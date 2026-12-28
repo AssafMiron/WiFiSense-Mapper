@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.3.1] - 2026-12-27
+
+### Added
+- **Home Assistant Repair Issues & Actionable Error Reporting (Fixes #16)**:
+  - Added centralized `issues.py` helper managing entry-scoped HA Repair issues (`Settings → System → Repairs`) that automatically create on failure and clear on recovery (and on entry removal).
+  - Surfaces clear, actionable alerts and logs for: unreachable direct router (`router_unreachable`), unreachable companion integration such as `tplink_deco` or `unifi` (`companion_integration_unreachable`), missing router credentials (`router_missing_credentials`), unloaded UniFi integration (`unifi_integration_not_loaded`), unassigned AP/mesh nodes (`unassigned_aps`), offline CSI nodes (`csi_nodes_unavailable`), and missing HA Areas (`no_areas_configured`).
+- **Config Flow Reconfigure Support**:
+  - Added `async_step_reconfigure` (`⋮ → Reconfigure`) so users can update router type, IP/hostname, or credentials after a DHCP IP change without deleting and re-adding the integration.
+- **Expanded Diagnostics & Health Reporting**:
+  - Added `router_type`, `router_host`, `router_mode`, `router_available`, `router_last_error`, `router_consecutive_failures`, `unassigned_aps`, `unavailable_csi_nodes`, and `active_issues` to Diagnostics downloads and the Troubleshooting UI step.
+
+### Fixed
+- **Silent Router/Deco Outage Masking (#16)**:
+  - Detected companion `tplink_deco` and `unifi` outages when all tracker entities are `unavailable`/`unknown` or the companion config entry is in `SETUP_RETRY`/`SETUP_ERROR`, and skipped emitting bogus client records for unavailable trackers.
+  - Fixed direct Deco API client silently swallowing exceptions when all internal requests failed; now re-raises so coordinator transitions immediately to outage mode.
+  - Marked router-dependent entities (`PresenceBinarySensor` when no local CSI node is online, `WiFiSenseRFMotionBinarySensor`, `WiFiSenseUnidentifiedPresenceBinarySensor`, `WifiClientCountSensor`, `RSSISignalSensor`, `AreaRFDisturbanceSensor`, person tracking sensors, and `WifiSenseDeviceTracker`) as `unavailable` instead of silently reporting `off`/`not_home`/`unknown` during router outages.
+  - Added transition-based logging (`ERROR` on first failure, `WARNING` every 30th repeated failure, `INFO` on recovery) to keep logs clear and actionable without flooding.
+- **CSI, Vacuum, Heatmap & Storage Observability**:
+  - Cleared stale CSI motion/score values when source entities become `unavailable`/`unknown` and marked `CSIMotionScoreSensor` (and all-offline `CSIMotionBinarySensor`) as `unavailable`.
+  - Logged non-numeric CSI motion scores, missing configured vacuum/person entities, first-time vacuum map fetch failures, heatmap render failures, fast-path update errors, and HA storage persistence errors.
+  - Passed configured `vacuum_entities` into coordinator startup discovery.
+- **UniFi Bridge Fixes**:
+  - Fixed `UniFiClient` missing auto-connect in `async_get_clients()` and replaced deprecated `hass.helpers` registry calls with `entity_registry.async_get` / `device_registry.async_get`.
+- **Troubleshooting Menu Fix**:
+  - Restored `deco_anchors` to the menu returned after submitting the Troubleshooting step.
+
+---
+
 ## [0.3.0] - 2026-10-01
 
 ### Added

@@ -188,6 +188,13 @@ class WifiClientCountSensor(WiFiSenseBaseSensor):
         self._attr_name = "WiFi Client Count"
 
     @property
+    def available(self) -> bool:
+        """Mark unavailable when router telemetry cannot be polled."""
+        return super().available and (
+            self.coordinator.router_client is None or self.coordinator.router_available
+        )
+
+    @property
     def native_value(self) -> int:
         """Return count of clients on this floor."""
         data = self.coordinator.data or {}
@@ -226,6 +233,13 @@ class RSSISignalSensor(WiFiSenseBaseSensor):
         )
         self._ap_mac = ap_mac
         self._attr_name = "Average RSSI"
+
+    @property
+    def available(self) -> bool:
+        """Mark unavailable when router telemetry cannot be polled."""
+        return super().available and (
+            self.coordinator.router_client is None or self.coordinator.router_available
+        )
 
     @property
     def native_value(self) -> float | None:
@@ -273,6 +287,11 @@ class CSIMotionScoreSensor(WiFiSenseBaseSensor):
         super().__init__(coordinator, entry, f"csi_score_{node.device_id}", device_info)
         self._node = node
         self._attr_name = "Motion Score"
+
+    @property
+    def available(self) -> bool:
+        """Mark unavailable when the backing CSI node is offline."""
+        return super().available and bool(getattr(self._node, "is_available", True))
 
     @property
     def native_value(self) -> float | None:
@@ -362,7 +381,10 @@ class MeshCoverageSensor(WiFiSenseBaseSensor):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         data = self.coordinator.data or {}
-        return data.get("coverage", {})
+        return {
+            **data.get("coverage", {}),
+            "router_available": self.coordinator.router_available,
+        }
 
 
 class AreaCoverageSensor(WiFiSenseBaseSensor):
@@ -458,6 +480,7 @@ class AreaCoverageSensor(WiFiSenseBaseSensor):
             "cross_covered": len(direct_aps) >= 2 or len(floor_aps) >= 2,
             "assigned_aps": assigned_ap_details,
             "active_clients_in_area": client_count,
+            "router_available": self.coordinator.router_available,
         }
 
 
@@ -478,6 +501,13 @@ class WifiSensePersonLocationSensor(WiFiSenseBaseSensor):
         self._mac = mac
         self._person_name = person_name
         self._attr_name = "Location"
+
+    @property
+    def available(self) -> bool:
+        """Mark unavailable when router telemetry cannot be polled."""
+        return super().available and (
+            self.coordinator.router_client is None or self.coordinator.router_available
+        )
 
     @property
     def native_value(self) -> str:
@@ -524,6 +554,13 @@ class WifiSensePersonActivitySensor(WiFiSenseBaseSensor):
         self._attr_name = "Activity"
 
     @property
+    def available(self) -> bool:
+        """Mark unavailable when router telemetry cannot be polled."""
+        return super().available and (
+            self.coordinator.router_client is None or self.coordinator.router_available
+        )
+
+    @property
     def native_value(self) -> str:
         person_tracking = (self.coordinator.data or {}).get("person_tracking", {})
         state = person_tracking.get(self._mac)
@@ -565,6 +602,13 @@ class WifiSensePersonCoordinatesSensor(WiFiSenseBaseSensor):
         self._mac = mac
         self._person_name = person_name
         self._attr_name = "Coordinates"
+
+    @property
+    def available(self) -> bool:
+        """Mark unavailable when router telemetry cannot be polled."""
+        return super().available and (
+            self.coordinator.router_client is None or self.coordinator.router_available
+        )
 
     @property
     def native_value(self) -> str:
@@ -613,6 +657,13 @@ class WifiSensePersonDistanceSensor(WiFiSenseBaseSensor):
         self._mac = mac
         self._person_name = person_name
         self._attr_name = "Distance"
+
+    @property
+    def available(self) -> bool:
+        """Mark unavailable when router telemetry cannot be polled."""
+        return super().available and (
+            self.coordinator.router_client is None or self.coordinator.router_available
+        )
 
     @property
     def native_value(self) -> float | None:
@@ -677,6 +728,13 @@ class AreaRFDisturbanceSensor(WiFiSenseBaseSensor):
         self._area_name = area_name
         self._attr_name = f"{area_name} RF Disturbance"
         self._attr_suggested_area = area_name
+
+    @property
+    def available(self) -> bool:
+        """Mark unavailable when router telemetry cannot be polled."""
+        return super().available and (
+            self.coordinator.router_client is None or self.coordinator.router_available
+        )
 
     @property
     def native_value(self) -> float:

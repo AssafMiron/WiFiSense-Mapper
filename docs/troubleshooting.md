@@ -21,12 +21,34 @@ View live logs via **Settings → System → Logs** or search for `wifisense_map
 
 ## Common Issues & Solutions
 
-### 1. "Cannot connect" or Router Authentication Errors (TP-Link Deco)
-* **Symptom**: Config flow reports `cannot_connect` or coordinator shows `Router poll failed`.
+### 1. "Cannot connect", Stale Deco IP, or Router Authentication Errors (TP-Link Deco)
+* **Symptoms**:
+  * Config flow reports `cannot_connect`, Core logs show `Cannot reach router` / `Connect call failed`, or Home Assistant displays a **Repair** alert under **Settings → System → Repairs**.
+  * Presence, RF motion, RSSI, and device tracker entities report **`unavailable`** (instead of silently reporting `off` / `not_home` or `unknown`).
 * **Causes & Fixes**:
+  * **Router IP Changed (DHCP Lease Renewal)**:
+    1. Check Core logs (**Settings → System → Logs**) for connection errors mentioning the router IP (e.g., `wifisense_mapper` or `tplink_deco`).
+    2. Verify the main Deco's current IP address in the **TP-Link Deco app**.
+    3. Update the IP in **Settings → Devices & Services** for both the companion **`tplink_deco`** integration (if used) and **WiFiSense Mapper → ⋮ → Reconfigure**.
+    4. Configure a static **DHCP reservation** for the main Deco unit on your gateway/ISP router so the IP cannot change again.
   * **Incorrect Password**: Make sure you are using the Deco web admin password (used when browsing to the router IP), not your WiFi SSID network password or TP-Link Cloud password.
-  * **Router IP Changed**: Ensure your Deco primary unit has a static DHCP reservation or fixed IP.
   * **Concurrent Logins**: Some Deco firmware versions only allow one active web session. If logged into the web UI in a browser, log out and retry.
+* **Why entities show `unavailable` instead of `off`**:
+  * When WiFiSense Mapper cannot poll your router (directly or via the companion `tplink_deco` / `unifi` integration), router-dependent entities switch to `unavailable` so you can immediately distinguish *"router unreachable"* from *"nobody is home"*. Areas with an online local ESP32 CSI node continue reporting degraded CSI-only presence.
+
+### Home Assistant Repair Alerts Reference
+
+WiFiSense Mapper automatically creates and clears alerts in **Settings → System → Repairs** for actionable issues:
+
+| Repair Alert | Severity | Meaning & Fix |
+|---|---|---|
+| **Router unreachable** | Error | Direct connection to the router host failed. Verify the IP via **⋮ → Reconfigure** and set a DHCP reservation. |
+| **Companion integration unreachable** | Error | `tplink_deco` or `unifi` is failing setup or all its trackers are `unavailable`/`unknown`. Fix the companion integration's host/credentials first. |
+| **Router credentials missing** | Error | Direct Deco mode has no host or password saved. Open **⋮ → Reconfigure**. |
+| **UniFi Network integration not loaded** | Error | Load/repair the official `unifi` integration or switch router source via **⋮ → Reconfigure**. |
+| **AP/mesh node(s) not assigned to a room** | Warning | One or more APs have no HA Area. Assign them in **Configure → Access Points & Deco Hub Placements**. |
+| **CSI sensing node(s) unavailable** | Warning | One or more ESP32 CSI nodes are offline. Stale motion states were cleared; check ESP32 power/WiFi. |
+| **No Home Assistant Areas configured** | Warning | Create Areas in **Settings → Areas, Labels & Zones** and reload WiFiSense Mapper. |
 
 ---
 

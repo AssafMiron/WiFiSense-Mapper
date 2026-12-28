@@ -6,7 +6,7 @@ from typing import Final
 
 # Integration domain & version
 DOMAIN: Final = "wifisense_mapper"
-VERSION: Final = "0.3.0"
+VERSION: Final = "0.3.1"
 
 # Platforms to set up
 PLATFORMS: Final = [
@@ -164,6 +164,20 @@ SERVICE_LEARN_BASELINE: Final = "learn_baseline"
 SERVICE_CALIBRATE_VACUUM: Final = "calibrate_vacuum_map"
 SERVICE_EXPORT_MAP: Final = "export_map"
 SERVICE_LINK_NODE_AREA: Final = "link_node_to_area"
+
+# ─── Repair issues & documentation ───────────────────────────────────────────
+
+DOCS_TROUBLESHOOTING_URL: Final = (
+    "https://github.com/AssafMiron/WiFiSense-Mapper/blob/main/docs/troubleshooting.md"
+)
+
+ISSUE_ROUTER_UNREACHABLE: Final = "router_unreachable"
+ISSUE_COMPANION_UNREACHABLE: Final = "companion_integration_unreachable"
+ISSUE_ROUTER_MISSING_CREDENTIALS: Final = "router_missing_credentials"
+ISSUE_UNIFI_NOT_LOADED: Final = "unifi_integration_not_loaded"
+ISSUE_UNASSIGNED_APS: Final = "unassigned_aps"
+ISSUE_CSI_NODES_UNAVAILABLE: Final = "csi_nodes_unavailable"
+ISSUE_NO_AREAS_CONFIGURED: Final = "no_areas_configured"
 
 # ─── Entity/device naming ─────────────────────────────────────────────────────
 

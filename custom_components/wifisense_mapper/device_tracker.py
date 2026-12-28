@@ -188,6 +188,13 @@ class WifiSenseDeviceTracker(CoordinatorEntity[WiFiSenseCoordinator], TrackerEnt
         return self._device_info
 
     @property
+    def available(self) -> bool:
+        """Mark unavailable when router telemetry cannot be polled."""
+        return super().available and (
+            self.coordinator.router_client is None or self.coordinator.router_available
+        )
+
+    @property
     def is_connected(self) -> bool:
         """Return True if the device is currently associated."""
         return self._mac in self.coordinator.router_clients

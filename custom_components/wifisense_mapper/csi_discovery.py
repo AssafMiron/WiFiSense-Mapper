@@ -75,6 +75,15 @@ class CSINodeInfo:
     all_entity_ids: list[str] = field(default_factory=list)
     """All entity IDs associated with this CSI device."""
 
+    is_available: bool = True
+    """True if at least one entity for this node has a valid live state."""
+
+    motion_score_value: float | None = None
+    """Latest numeric CSI motion score value, or None if unavailable."""
+
+    motion_detected_value: bool = False
+    """Latest binary motion/presence state, cleared to False when unavailable."""
+
 
 def discover_csi_nodes(hass: HomeAssistant) -> list[CSINodeInfo]:
     """Scan registries and return discovered CSI nodes.

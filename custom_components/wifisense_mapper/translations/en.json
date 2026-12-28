@@ -16,6 +16,22 @@
           "router_username": "Admin username",
           "router_password": "Admin password"
         }
+      },
+      "reconfigure": {
+        "title": "Reconfigure WiFiSense Mapper",
+        "description": "Update your router type, IP address, or credentials. Leave the password blank to keep the currently saved password.\n\n{detected_info}",
+        "data": {
+          "router_type": "Router type",
+          "router_host": "Router IP address or hostname",
+          "router_username": "Admin username",
+          "router_password": "Admin password (leave blank to keep current)"
+        },
+        "data_description": {
+          "router_type": "Primary WiFi data source integration.",
+          "router_host": "Current local IP address or hostname of the main router (e.g. after a DHCP change).",
+          "router_username": "Local admin username (default: admin).",
+          "router_password": "Local web admin password. Leave blank to keep the existing saved password."
+        }
       }
     },
     "error": {
@@ -25,7 +41,8 @@
       "unknown": "Unexpected error. Check the Home Assistant logs for details."
     },
     "abort": {
-      "already_configured": "WiFiSense Mapper is already configured."
+      "already_configured": "WiFiSense Mapper is already configured.",
+      "reconfigure_successful": "WiFiSense Mapper router settings updated successfully."
     }
   },
   "options": {
@@ -98,8 +115,38 @@
       },
       "troubleshooting": {
         "title": "Diagnostics & System Health",
-        "description": "System Status:\n\n• **Pillow (Image Rendering)**: {pillow_status}\n• **Router Client**: {router_status}\n• **Mesh Coverage**: {coverage_info}\n\n### Recent WiFiSense Logs:\n*(Select and copy the logs below)*\n```text\n{recent_logs}\n```\n\n*(Click Submit to return to the Options Menu)*"
+        "description": "System Status:\n\n• **Pillow (Image Rendering)**: {pillow_status}\n• **Router Client**: {router_status}\n• **Active Health Issues**: {active_issues}\n• **Mesh Coverage**: {coverage_info}\n\n### Recent WiFiSense Logs:\n*(Select and copy the logs below)*\n```text\n{recent_logs}\n```\n\n*(Click Submit to return to the Options Menu)*"
       }
+    }
+  },
+  "issues": {
+    "router_unreachable": {
+      "title": "Router unreachable ({host})",
+      "description": "WiFiSense Mapper cannot reach your **{router_type}** router at **{host}** ({error}).\n\nPresence, RSSI, RF motion, and device tracker entities are marked `unavailable` until connectivity is restored.\n\n**How to fix:**\n1. Check the router's current IP address (e.g. in the TP-Link Deco app — it may have changed via DHCP).\n2. Go to **Settings → Devices & Services → WiFiSense Mapper → ⋮ → Reconfigure** and update the IP address and credentials.\n3. Set a static **DHCP reservation** for the main router on your gateway/ISP router to prevent this from happening again."
+    },
+    "companion_integration_unreachable": {
+      "title": "Companion integration '{integration}' unreachable ({host})",
+      "description": "WiFiSense Mapper relies on the **{integration}** integration (configured host: **{host}**), which is currently failing or reporting all device trackers as unavailable ({error}).\n\nPresence, RSSI, RF motion, and device tracker entities are marked `unavailable` until **{integration}** recovers.\n\n**How to fix:**\n1. Check **Settings → System → Logs** for connection errors from `{integration}`.\n2. Verify your router's current IP address (e.g. in the TP-Link Deco app — it may have changed via DHCP).\n3. Update the IP address in **{integration}** (and in **WiFiSense Mapper → ⋮ → Reconfigure** if needed).\n4. Set a static **DHCP reservation** for the main router on your gateway/ISP router."
+    },
+    "router_missing_credentials": {
+      "title": "Router credentials missing ({router_type})",
+      "description": "WiFiSense Mapper is configured for **{router_type}** direct mode, but the router host or admin password is missing and no companion integration was found in Home Assistant.\n\nOpen **Settings → Devices & Services → WiFiSense Mapper → ⋮ → Reconfigure** to enter the router IP and admin password."
+    },
+    "unifi_integration_not_loaded": {
+      "title": "UniFi Network integration not loaded",
+      "description": "WiFiSense Mapper is configured to bridge the **UniFi Network** integration, but `unifi` is not currently loaded in Home Assistant.\n\nInstall or repair the official UniFi Network integration in **Settings → Devices & Services**, or switch WiFiSense Mapper's router source via **⋮ → Reconfigure**."
+    },
+    "unassigned_aps": {
+      "title": "{count} AP/mesh node(s) not assigned to a room",
+      "description": "The following Access Points or mesh nodes have no Home Assistant Area assigned: **{ap_list}**.\n\nRoom presence and coverage sensors cannot attribute devices to rooms accurately until these nodes are assigned. Open **Settings → Devices & Services → WiFiSense Mapper → Configure → Access Points & Deco Hub Placements**."
+    },
+    "csi_nodes_unavailable": {
+      "title": "{count} CSI sensing node(s) unavailable",
+      "description": "The following ESP32 CSI node(s) are currently unavailable or unknown: **{node_list}**.\n\nStale motion states have been cleared to avoid false presence. Check node power, WiFi connectivity, and ESPHome/MQTT status in Home Assistant."
+    },
+    "no_areas_configured": {
+      "title": "No Home Assistant Areas configured",
+      "description": "WiFiSense Mapper did not find any Areas in Home Assistant.\n\nRoom presence, RF motion, and area coverage entities cannot be created until you define Areas under **Settings → Areas, Labels & Zones** and reload WiFiSense Mapper."
     }
   },
   "entity": {
