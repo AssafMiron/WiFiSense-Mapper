@@ -54,33 +54,34 @@ async def async_setup_entry(
     )
     entities.append(MeshCoverageSensor(coordinator, entry, hub_device_info))
 
-    # Per-person tracking sensors
+    # Per-person tracking sensors (keyed by stable tracker_key: person.* or standalone MAC)
     trackers = coordinator.localization_engine.trackers
-    for mac, tracker in trackers.items():
+    for tracker_key, tracker in trackers.items():
         person_name = tracker.person_name
-        client = coordinator.router_clients.get(mac)
+        active_mac = tracker.mac or tracker_key
+        client = coordinator.router_clients.get(active_mac)
         label = client.hostname if client and client.hostname else None
         person_dev_info = _person_device_info(
-            entry, mac, person_name, device_label=label
+            entry, tracker_key, person_name, device_label=label
         )
         entities.append(
             WifiSensePersonLocationSensor(
-                coordinator, entry, mac, person_name, person_dev_info
+                coordinator, entry, tracker_key, person_name, person_dev_info
             )
         )
         entities.append(
             WifiSensePersonActivitySensor(
-                coordinator, entry, mac, person_name, person_dev_info
+                coordinator, entry, tracker_key, person_name, person_dev_info
             )
         )
         entities.append(
             WifiSensePersonCoordinatesSensor(
-                coordinator, entry, mac, person_name, person_dev_info
+                coordinator, entry, tracker_key, person_name, person_dev_info
             )
         )
         entities.append(
             WifiSensePersonDistanceSensor(
-                coordinator, entry, mac, person_name, person_dev_info
+                coordinator, entry, tracker_key, person_name, person_dev_info
             )
         )
 
@@ -484,6 +485,15 @@ class AreaCoverageSensor(WiFiSenseBaseSensor):
         }
 
 
+def _person_available(coordinator: WiFiSenseCoordinator, tracker_key: str) -> bool:
+    """Return True when router telemetry is available OR live Companion App Wi-Fi covers this person."""
+    if coordinator.router_client is None or coordinator.router_available:
+        return True
+    engine = getattr(coordinator, "localization_engine", None)
+    tracker = engine.get_tracker(tracker_key) if (engine and hasattr(engine, "get_tracker")) else None
+    return bool(tracker and getattr(tracker, "has_live_companion_wifi", False))
+
+
 class WifiSensePersonLocationSensor(WiFiSenseBaseSensor):
     """Current room/area location and micro-zone for a tracked person."""
 
@@ -504,10 +514,8 @@ class WifiSensePersonLocationSensor(WiFiSenseBaseSensor):
 
     @property
     def available(self) -> bool:
-        """Mark unavailable when router telemetry cannot be polled."""
-        return super().available and (
-            self.coordinator.router_client is None or self.coordinator.router_available
-        )
+        """Mark unavailable when router telemetry cannot be polled and no Companion Wi-Fi is live."""
+        return super().available and _person_available(self.coordinator, self._mac)
 
     @property
     def native_value(self) -> str:
@@ -555,10 +563,8 @@ class WifiSensePersonActivitySensor(WiFiSenseBaseSensor):
 
     @property
     def available(self) -> bool:
-        """Mark unavailable when router telemetry cannot be polled."""
-        return super().available and (
-            self.coordinator.router_client is None or self.coordinator.router_available
-        )
+        """Mark unavailable when router telemetry cannot be polled and no Companion Wi-Fi is live."""
+        return super().available and _person_available(self.coordinator, self._mac)
 
     @property
     def native_value(self) -> str:
@@ -575,7 +581,9 @@ class WifiSensePersonActivitySensor(WiFiSenseBaseSensor):
         if not state:
             return {"mac": self._mac}
         return {
-            "mac": self._mac,
+            "mac": state.mac or self._mac,
+            "is_randomized_mac": state.is_randomized_mac,
+            "mac_resolution_source": state.mac_resolution_source,
             "confidence": state.confidence,
             "dwell_time_s": int(state.dwell_time_s),
             "speed_mps": state.speed_mps,
@@ -605,10 +613,8 @@ class WifiSensePersonCoordinatesSensor(WiFiSenseBaseSensor):
 
     @property
     def available(self) -> bool:
-        """Mark unavailable when router telemetry cannot be polled."""
-        return super().available and (
-            self.coordinator.router_client is None or self.coordinator.router_available
-        )
+        """Mark unavailable when router telemetry cannot be polled and no Companion Wi-Fi is live."""
+        return super().available and _person_available(self.coordinator, self._mac)
 
     @property
     def native_value(self) -> str:
@@ -626,7 +632,7 @@ class WifiSensePersonCoordinatesSensor(WiFiSenseBaseSensor):
         if not state:
             return {"mac": self._mac, "x_pct": 50.0, "y_pct": 50.0}
         return {
-            "mac": self._mac,
+            "mac": state.mac or self._mac,
             "x_m": state.x_m,
             "y_m": state.y_m,
             "x_pct": state.x_pct,
@@ -660,10 +666,8 @@ class WifiSensePersonDistanceSensor(WiFiSenseBaseSensor):
 
     @property
     def available(self) -> bool:
-        """Mark unavailable when router telemetry cannot be polled."""
-        return super().available and (
-            self.coordinator.router_client is None or self.coordinator.router_available
-        )
+        """Mark unavailable when router telemetry cannot be polled and no Companion Wi-Fi is live."""
+        return super().available and _person_available(self.coordinator, self._mac)
 
     @property
     def native_value(self) -> float | None:
@@ -694,7 +698,9 @@ class WifiSensePersonDistanceSensor(WiFiSenseBaseSensor):
                 quality = "Weak"
 
         return {
-            "mac": self._mac,
+            "mac": state.mac or self._mac,
+            "is_randomized_mac": state.is_randomized_mac,
+            "mac_resolution_source": state.mac_resolution_source,
             "connected_ap": state.connected_ap_name or state.ap_mac or "Unknown",
             "connected_ap_mac": state.ap_mac,
             "rssi": state.rssi,
@@ -816,12 +822,16 @@ def _person_device_info(
     person_name: str,
     device_label: str | None = None,
 ) -> DeviceInfo:
-    norm_mac = mac.lower().replace("-", ":").replace(".", ":")
+    norm_key = (
+        mac.lower()
+        if mac.lower().startswith("person.")
+        else mac.lower().replace("-", ":").replace(".", ":")
+    )
     display_name = f"WiFiSense — {person_name}"
     if device_label and device_label.lower() != person_name.lower():
         display_name = f"WiFiSense — {person_name} ({device_label})"
     return DeviceInfo(
-        identifiers={(DOMAIN, f"{entry.entry_id}_person_{norm_mac}")},
+        identifiers={(DOMAIN, f"{entry.entry_id}_person_{norm_key}")},
         name=display_name,
         manufacturer=MANUFACTURER,
         model="WiFi Person Tracker",

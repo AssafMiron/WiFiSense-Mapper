@@ -12,9 +12,12 @@ from homeassistant.core import callback
 
 from .const import (
     CONF_ADAPTIVE_POLLING,
+    CONF_ALLOW_HOSTNAME_FALLBACK,
     CONF_ANOMALY_THRESHOLD,
+    CONF_AUTO_SYNC_HA_PERSONS,
     CONF_BASELINE_DAYS,
     CONF_DECO_ANCHORS,
+    CONF_EXCLUDED_PERSONS,
     CONF_FAST_EVENT_PUSH,
     CONF_HEATMAP_ENABLED,
     CONF_PERSON_TAGS,
@@ -29,10 +32,14 @@ from .const import (
     CONF_ROUTER_PASSWORD,
     CONF_ROUTER_TYPE,
     CONF_ROUTER_USERNAME,
+    CONF_STALE_MAC_THRESHOLD_HOURS,
     CONF_STATIONARY_DEVICES,
+    CONF_USE_COMPANION_APP,
     CONF_VACUUM_ENTITIES,
     DEFAULT_ADAPTIVE_POLLING,
+    DEFAULT_ALLOW_HOSTNAME_FALLBACK,
     DEFAULT_ANOMALY_THRESHOLD,
+    DEFAULT_AUTO_SYNC_HA_PERSONS,
     DEFAULT_BASELINE_DAYS,
     DEFAULT_FAST_EVENT_PUSH,
     DEFAULT_POLL_INTERVAL,
@@ -42,6 +49,8 @@ from .const import (
     DEFAULT_RF_SENSING_ENABLED,
     DEFAULT_RF_SENSITIVITY,
     DEFAULT_RF_WALL_BLEED_SUPPRESSION,
+    DEFAULT_STALE_MAC_THRESHOLD_HOURS,
+    DEFAULT_USE_COMPANION_APP,
     DOMAIN,
     ROUTER_TYPE_DECO,
     ROUTER_TYPE_NONE,
@@ -729,25 +738,48 @@ class WiFiSenseOptionsFlow(config_entries.OptionsFlow):
     async def async_step_person_tracking(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Map WiFi client devices / wearables to Home Assistant Person entities."""
+        """Configure HA Person sync, Companion App fusion, randomized MAC options, and manual tags."""
+        from .clients.base import RouterClient
+
         current = dict(self.config_entry.options)
         current_person_tags: dict[str, Any] = dict(current.get(CONF_PERSON_TAGS, {}))
 
         # Discover all HA person entities
         person_entities = self.hass.states.async_entity_ids("person")
         person_options = {"": "None (Not Tracked as Person)"}
+        person_selector_options: list[selector.SelectOptionDict] = []
         for pe in person_entities:
             state = self.hass.states.get(pe)
             name = state.name if state and state.name else pe
             person_options[pe] = f"{name} ({pe})"
+            person_selector_options.append(
+                selector.SelectOptionDict(value=pe, label=f"{name} ({pe})")
+            )
 
         clients = self._get_known_clients()
 
+        def _display_label(mac: str, base_label: str) -> str:
+            if RouterClient.is_randomized_mac(mac):
+                return f"{base_label} ⚠️ [Randomized MAC]"
+            return base_label
+
         if user_input is not None:
+            for key in (
+                CONF_AUTO_SYNC_HA_PERSONS,
+                CONF_USE_COMPANION_APP,
+                CONF_ALLOW_HOSTNAME_FALLBACK,
+                CONF_STALE_MAC_THRESHOLD_HOURS,
+                CONF_EXCLUDED_PERSONS,
+            ):
+                if key in user_input:
+                    current[key] = user_input[key]
+
             updated_tags = dict(current_person_tags)
-            for mac, label in clients.items():
+            for mac, base_label in clients.items():
+                rand_label = _display_label(mac, base_label)
                 val = (
-                    user_input.get(label)
+                    user_input.get(rand_label)
+                    or user_input.get(base_label)
                     or user_input.get(f"person_{mac.replace(':', '_')}")
                     or user_input.get(mac)
                 )
@@ -757,25 +789,120 @@ class WiFiSenseOptionsFlow(config_entries.OptionsFlow):
                         "person_entity_id": val,
                         "person_name": person_name,
                     }
-                elif mac in updated_tags:
+                elif mac in updated_tags and (
+                    rand_label in user_input
+                    or base_label in user_input
+                    or f"person_{mac.replace(':', '_')}" in user_input
+                    or mac in user_input
+                ):
                     updated_tags.pop(mac)
             current[CONF_PERSON_TAGS] = updated_tags
             return self.async_create_entry(title="", data=current)
 
-        schema_dict: dict[Any, Any] = {}
-        for mac, label in clients.items():
+        schema_dict: dict[Any, Any] = {
+            vol.Optional(
+                CONF_AUTO_SYNC_HA_PERSONS,
+                default=current.get(
+                    CONF_AUTO_SYNC_HA_PERSONS, DEFAULT_AUTO_SYNC_HA_PERSONS
+                ),
+            ): bool,
+            vol.Optional(
+                CONF_USE_COMPANION_APP,
+                default=current.get(CONF_USE_COMPANION_APP, DEFAULT_USE_COMPANION_APP),
+            ): bool,
+            vol.Optional(
+                CONF_ALLOW_HOSTNAME_FALLBACK,
+                default=current.get(
+                    CONF_ALLOW_HOSTNAME_FALLBACK, DEFAULT_ALLOW_HOSTNAME_FALLBACK
+                ),
+            ): bool,
+            vol.Optional(
+                CONF_STALE_MAC_THRESHOLD_HOURS,
+                default=current.get(
+                    CONF_STALE_MAC_THRESHOLD_HOURS, DEFAULT_STALE_MAC_THRESHOLD_HOURS
+                ),
+            ): vol.All(vol.Coerce(int), vol.Range(min=1, max=168)),
+            vol.Optional(
+                CONF_EXCLUDED_PERSONS,
+                default=current.get(CONF_EXCLUDED_PERSONS, []),
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=person_selector_options,
+                    multiple=True,
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            ),
+        }
+
+        randomized_macs: list[str] = []
+        for mac, base_label in clients.items():
             existing = current_person_tags.get(mac, {})
             existing_person = (
                 existing
                 if isinstance(existing, str)
                 else existing.get("person_entity_id", "")
             )
+            label = _display_label(mac, base_label)
+            if RouterClient.is_randomized_mac(mac):
+                randomized_macs.append(base_label)
             schema_dict[vol.Optional(label, default=existing_person)] = vol.In(
                 person_options
             )
 
+        # Build live sync summary from coordinator if loaded
+        coord = (
+            self.hass.data.get(DOMAIN, {})
+            .get(self.config_entry.entry_id, {})
+            .get("coordinator")
+        )
+        sync_lines: list[str] = []
+        if coord and getattr(coord, "localization_engine", None):
+            for tracker in coord.localization_engine.trackers.values():
+                st = tracker.latest_state
+                mac_txt = st.mac or "no active MAC"
+                rand_badge = " ⚠️ Randomized" if st.is_randomized_mac else ""
+                if st.is_randomized_mac and st.mac:
+                    label_cand = f"{tracker.person_name} ({st.mac})"
+                    if label_cand not in randomized_macs:
+                        randomized_macs.append(label_cand)
+                ind_keys = sorted(st.companion_indicators.keys())
+                comp_txt = (
+                    f" | Companion: {', '.join(ind_keys)}"
+                    if st.companion_app_linked and ind_keys
+                    else (" | Companion linked" if st.companion_app_linked else "")
+                )
+                sync_lines.append(
+                    f"• **{tracker.person_name}** — `{mac_txt}`{rand_badge} "
+                    f"(source: `{st.mac_resolution_source}`){comp_txt}"
+                )
+
+        sync_summary = (
+            "\n".join(sync_lines)
+            if sync_lines
+            else "*(No persons synced yet — add a Wi-Fi or Companion App tracker to a Home Assistant Person)*"
+        )
+
+        if randomized_macs:
+            randomized_warning = (
+                "\n\n> ⚠️ **Randomized (Private) Wi-Fi MAC detected** on: "
+                + ", ".join(randomized_macs[:5])
+                + (
+                    f" (+{len(randomized_macs) - 5} more)"
+                    if len(randomized_macs) > 5
+                    else ""
+                )
+                + ". WiFiSense supports these via HA Person Sync & Companion App fusion, "
+                "but for maximum reliability set **Phone/Device MAC** for your home SSID "
+                "(iOS: *Private Wi-Fi Address → Off/Fixed*; Android: *MAC address type → Phone MAC*)."
+            )
+        else:
+            randomized_warning = ""
+
         client_legend = (
-            "\n".join(f"• {name}" for name in list(clients.values())[:15])
+            "\n".join(
+                f"• {_display_label(mac, name)}"
+                for mac, name in list(clients.items())[:15]
+            )
             if clients
             else "*(No WiFi clients detected yet)*"
         )
@@ -788,6 +915,8 @@ class WiFiSenseOptionsFlow(config_entries.OptionsFlow):
             description_placeholders={
                 "client_legend": client_legend,
                 "client_count": str(len(clients)),
+                "sync_summary": sync_summary,
+                "randomized_warning": randomized_warning,
             },
         )
 

@@ -123,8 +123,18 @@ WiFiSense Mapper provides room-level device tracking for individual Wi-Fi client
 
 | Entity ID | State | Source Type | Description |
 |---|---|---|---|
-| `device_tracker.{person}_wifi` | `{area_name}` / `not_home` | `router` | Position of a tracked Person mapped via the Person Tracking options flow. Attached directly to the Person's unified HA device. |
+| `device_tracker.{person}_wifi` | `{area_name}` / `not_home` | `router` | Position of a tracked Person (auto-synced from HA `person.*` or mapped via Options Flow). Attached directly to the Person's unified HA device. |
 | `device_tracker.{hostname_or_mac}` | `{area_name}` / `not_home` | `router` | Position of an individual WiFi client based on connected AP proximity and area assignment (opt-in or when tagged). |
+
+### Enriched Person Tracking Attributes
+Person sensors (`Location`, `Activity`, `Distance`) and `WifiSenseDeviceTracker` expose randomized-MAC and sync diagnostics:
+- `mac`: Currently active resolved MAC address.
+- `known_macs`: All static, synced, and recovered MAC addresses linked to this person.
+- `is_randomized_mac`: `true` if the active MAC has the IEEE 802 locally administered unicast bit set (second hex digit `2`, `6`, `a`, or `e`).
+- `mac_resolution_source`: How the active device was matched (`ha_person_sync`, `manual_tag`, `companion_ip_match`, `hostname_fallback`, or `companion_direct`).
+- `synced_device_trackers`: Attached non-WiFiSense HA `device_tracker.*` entities.
+- `companion_app_linked`: `true` if an HA Companion App (`mobile_app`) tracker is linked.
+- `companion_indicators`: Snapshot of active Companion App sensor values (`state`, `wifi_ssid`, `wifi_bssid`, `wifi_ip`, `wifi_rssi`, `wifi_band`, `detected_activity`, `is_charging`, `is_interactive`).
 
 > [!NOTE]
 > Device tracking operates at **room-level** granularity (AP proximity), not GPS accuracy. Devices in deep sleep may report stale locations until active WiFi traffic resumes. Trackers for untagged devices are kept disabled by default to avoid entity explosion on large home networks.

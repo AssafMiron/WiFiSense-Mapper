@@ -1,0 +1,693 @@
+"""Tests for Issue #18: Randomized MAC support, HA Person sync, and Companion App fusion."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from unittest.mock import MagicMock
+
+import pytest
+from homeassistant import data_entry_flow
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.device_registry import DeviceInfo
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.wifisense_mapper import _async_migrate_person_registry_entries
+from custom_components.wifisense_mapper.clients.base import (
+    APStats,
+    ClientInfo,
+    RouterClient,
+)
+from custom_components.wifisense_mapper.const import (
+    CONF_ALLOW_HOSTNAME_FALLBACK,
+    CONF_AUTO_SYNC_HA_PERSONS,
+    CONF_EXCLUDED_PERSONS,
+    CONF_FAST_EVENT_PUSH,
+    CONF_PERSON_TAGS,
+    CONF_ROUTER_TYPE,
+    CONF_STALE_MAC_THRESHOLD_HOURS,
+    CONF_USE_COMPANION_APP,
+    DOMAIN,
+    ISSUE_STALE_PERSON_MAC,
+    ROUTER_TYPE_NONE,
+    STATE_AWAY,
+    STATE_STATIONARY,
+    STATE_WALKING,
+)
+from custom_components.wifisense_mapper.coordinator import WiFiSenseCoordinator
+from custom_components.wifisense_mapper.device_tracker import WifiSenseDeviceTracker
+from custom_components.wifisense_mapper.diagnostics import (
+    async_get_config_entry_diagnostics,
+)
+from custom_components.wifisense_mapper.engine.grid import SpatialGrid
+from custom_components.wifisense_mapper.engine.localization import (
+    STANDBY_MAX_AGE_S,
+    PersonTracker,
+)
+from custom_components.wifisense_mapper.engine.rf_sensing import (
+    StationaryDeviceClassifier,
+)
+from custom_components.wifisense_mapper.issues import issue_id_for_entry
+from custom_components.wifisense_mapper.person_sync import (
+    discover_ha_person_profiles,
+    match_bssid_to_ap,
+)
+from custom_components.wifisense_mapper.sensor import WifiSensePersonLocationSensor
+
+
+def _issue_exists(hass: HomeAssistant, issue_key: str, entry_id: str) -> bool:
+    reg = ir.async_get(hass)
+    return (
+        reg.async_get_issue(DOMAIN, issue_id_for_entry(issue_key, entry_id)) is not None
+    )
+
+
+def _setup_mobile_app_device(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    device_name: str = "S23 FE",
+    tracker_state: str = "home",
+    wifi_ip: str | None = "192.168.1.50",
+    wifi_bssid: str | None = "b2:a7:b9:bb:32:32",
+    wifi_ssid: str | None = "HomeNet",
+    wifi_rssi: str | None = "-58",
+    wifi_freq: str | None = "5180",
+    detected_activity: str | None = "still",
+    is_charging: str | None = "off",
+    interactive: str | None = "on",
+) -> tuple[str, list[str]]:
+    """Create a mobile_app device with tracker and canonical indicator sensors."""
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+
+    dev = dev_reg.async_get_or_create(
+        config_entry_id=config_entry.entry_id,
+        identifiers={("mobile_app", f"dev_{device_name.lower().replace(' ', '_')}")},
+        name=device_name,
+    )
+    slug = device_name.lower().replace(" ", "_")
+    tracker = ent_reg.async_get_or_create(
+        domain="device_tracker",
+        platform="mobile_app",
+        unique_id=f"{slug}_tracker",
+        device_id=dev.id,
+        config_entry=config_entry,
+    )
+    hass.states.async_set(
+        tracker.entity_id,
+        tracker_state,
+        {"source_type": "gps", "gps_accuracy": 10},
+    )
+
+    sensor_ids: list[str] = []
+    defs = [
+        ("sensor", f"{slug}_wifi_ip_address", wifi_ip),
+        ("sensor", f"{slug}_wifi_bssid", wifi_bssid),
+        ("sensor", f"{slug}_wifi_connection", wifi_ssid),
+        ("sensor", f"{slug}_wifi_signal_strength", wifi_rssi),
+        ("sensor", f"{slug}_wifi_frequency", wifi_freq),
+        ("sensor", f"{slug}_detected_activity", detected_activity),
+        ("binary_sensor", f"{slug}_is_charging", is_charging),
+        ("binary_sensor", f"{slug}_interactive", interactive),
+    ]
+    for domain, uid, val in defs:
+        ent = ent_reg.async_get_or_create(
+            domain=domain,
+            platform="mobile_app",
+            unique_id=uid,
+            device_id=dev.id,
+            config_entry=config_entry,
+        )
+        if val is not None:
+            hass.states.async_set(ent.entity_id, val)
+        sensor_ids.append(ent.entity_id)
+
+    return tracker.entity_id, sensor_ids
+
+
+def test_is_randomized_mac_detection() -> None:
+    """Verify IEEE 802 locally administered unicast MAC detection."""
+    # Locally administered unicast (second hex char 2, 6, a, e)
+    assert RouterClient.is_randomized_mac("8e:11:22:33:44:55") is True
+    assert RouterClient.is_randomized_mac("02:aa:bb:cc:dd:ee") is True
+    assert RouterClient.is_randomized_mac("16-22-33-44-55-66") is True
+    assert RouterClient.is_randomized_mac("3A:44:55:66:77:88") is True
+
+    # Universally administered unicast
+    assert RouterClient.is_randomized_mac("aa:bb:cc:dd:ee:01") is True  # second char 'a'
+    assert RouterClient.is_randomized_mac("b0:a7:b9:bb:32:30") is False
+    assert RouterClient.is_randomized_mac("00:11:22:33:44:55") is False
+    assert RouterClient.is_randomized_mac("d4:5d:64:11:22:33") is False
+
+    # Multicast / broadcast (bit 0 set)
+    assert RouterClient.is_randomized_mac("ff:ff:ff:ff:ff:ff") is False
+    assert RouterClient.is_randomized_mac("03:11:22:33:44:55") is False
+
+    # Invalid inputs
+    assert RouterClient.is_randomized_mac("") is False
+    assert RouterClient.is_randomized_mac("not-a-mac") is False
+
+
+def test_stationary_classifier_excludes_randomized_macs() -> None:
+    """Randomized MACs are excluded from auto-stationary IoT links unless forced."""
+    clf = StationaryDeviceClassifier(min_samples=2, min_dwell_sec=0.0)
+    rand_mac = "8e:11:22:33:44:55"
+    static_mac = "b0:a7:b9:00:00:11"
+
+    for t in (1.0, 10.0, 20.0):
+        clf.record_client(rand_mac, "ap:01", now=t)
+        clf.record_client(static_mac, "ap:01", now=t)
+
+    assert clf.is_stationary(static_mac, now=25.0) is True
+    assert clf.is_stationary(rand_mac, now=25.0) is False
+
+    # Explicit user override still wins
+    clf.set_forced_stationary([rand_mac])
+    assert clf.is_stationary(rand_mac, now=25.0) is True
+
+
+def test_match_bssid_to_ap_exact_learned_and_heuristic() -> None:
+    """Test BSSID matching via learned map, direct match, and unique near-MAC heuristic."""
+    ap_stats = {
+        "b0:a7:b9:bb:32:30": APStats(mac="b0:a7:b9:bb:32:30", name="Office Deco"),
+        "b0:a7:b9:cc:44:10": APStats(mac="b0:a7:b9:cc:44:10", name="Kitchen Deco"),
+    }
+    learned = {"de:ad:be:ef:11:22": "b0:a7:b9:cc:44:10"}
+
+    # Learned map wins
+    assert match_bssid_to_ap("DE:AD:BE:EF:11:22", ap_stats, learned) == "b0:a7:b9:cc:44:10"
+    # Direct hit
+    assert match_bssid_to_ap("b0:a7:b9:bb:32:30", ap_stats, learned) == "b0:a7:b9:bb:32:30"
+    # Multi-radio near-MAC heuristic (LAA bit flipped + last octet +2)
+    assert match_bssid_to_ap("b2:a7:b9:bb:32:32", ap_stats, {}) == "b0:a7:b9:bb:32:30"
+    # Unknown BSSID
+    assert match_bssid_to_ap("99:88:77:66:55:44", ap_stats, {}) is None
+    # Placeholder invalid BSSID
+    assert match_bssid_to_ap("02:00:00:00:00:00", ap_stats, {}) is None
+
+
+@pytest.mark.asyncio
+async def test_discover_ha_person_profiles_and_exclusions(hass: HomeAssistant) -> None:
+    """Auto-sync discovers HA persons with Wi-Fi or mobile_app trackers and skips others."""
+    deco_entry = MockConfigEntry(domain="tplink_deco", entry_id="deco_e")
+    deco_entry.add_to_hass(hass)
+    mobile_entry = MockConfigEntry(domain="mobile_app", entry_id="mobile_e")
+    mobile_entry.add_to_hass(hass)
+
+    ent_reg = er.async_get(hass)
+    router_dt = ent_reg.async_get_or_create(
+        domain="device_tracker",
+        platform="tplink_deco",
+        unique_id="8e:22:33:44:55:66",
+        config_entry=deco_entry,
+    )
+    hass.states.async_set(
+        router_dt.entity_id,
+        "home",
+        {"mac": "8E:22:33:44:55:66", "host_name": "S23-FE"},
+    )
+    # WiFiSense's own tracker must be ignored to prevent circular loops
+    ws_dt = ent_reg.async_get_or_create(
+        domain="device_tracker",
+        platform=DOMAIN,
+        unique_id="ws_tracker_person.alice",
+    )
+    hass.states.async_set(ws_dt.entity_id, "Office")
+
+    mobile_dt_id, _ = _setup_mobile_app_device(hass, mobile_entry, device_name="Pixel 9")
+
+    # Person 1: router + WiFiSense own tracker (WiFiSense ignored)
+    hass.states.async_set(
+        "person.alice",
+        "home",
+        {"friendly_name": "Alice", "device_trackers": [router_dt.entity_id, ws_dt.entity_id]},
+    )
+    # Person 2: mobile_app only
+    hass.states.async_set(
+        "person.bob",
+        "home",
+        {"friendly_name": "Bob", "device_trackers": [mobile_dt_id]},
+    )
+    # Person 3: no wifi or mobile_app trackers
+    hass.states.async_set(
+        "person.guest",
+        "not_home",
+        {"friendly_name": "Guest", "device_trackers": []},
+    )
+    # Person 4: excluded by user
+    hass.states.async_set(
+        "person.excluded",
+        "home",
+        {"friendly_name": "Excluded", "device_trackers": [router_dt.entity_id]},
+    )
+
+    profiles = discover_ha_person_profiles(
+        hass, excluded_persons={"person.excluded"}, include_companion=True
+    )
+    assert set(profiles.keys()) == {"person.alice", "person.bob"}
+    assert profiles["person.alice"].synced_macs == ["8e:22:33:44:55:66"]
+    assert profiles["person.alice"].router_tracker_entity_ids == [router_dt.entity_id]
+    assert profiles["person.bob"].companion_app is not None
+    assert profiles["person.bob"].companion_app.wifi_ip == "192.168.1.50"
+    assert profiles["person.bob"].companion_app.wifi_band == "5GHz"
+
+
+@pytest.mark.asyncio
+async def test_live_phone_swap_issue_18_no_loop(hass: HomeAssistant) -> None:
+    """Issue #18: swapping S21 FE -> S23 FE (8e:... randomized MAC) live-syncs without loops."""
+    deco_entry = MockConfigEntry(domain="tplink_deco", entry_id="deco_swap")
+    deco_entry.add_to_hass(hass)
+    ent_reg = er.async_get(hass)
+
+    old_dt = ent_reg.async_get_or_create(
+        domain="device_tracker",
+        platform="tplink_deco",
+        unique_id="d4:5d:64:11:22:33",
+        config_entry=deco_entry,
+    )
+    new_dt = ent_reg.async_get_or_create(
+        domain="device_tracker",
+        platform="tplink_deco",
+        unique_id="8e:aa:bb:cc:dd:ee",
+        config_entry=deco_entry,
+    )
+    hass.states.async_set(
+        old_dt.entity_id, "not_home", {"mac": "d4:5d:64:11:22:33", "host_name": "S21-FE"}
+    )
+    hass.states.async_set(
+        new_dt.entity_id,
+        "home",
+        {"mac": "8e:aa:bb:cc:dd:ee", "host_name": "S23-FE", "rssi": -52},
+    )
+    hass.states.async_set(
+        "person.assaf",
+        "home",
+        {"friendly_name": "Assaf", "device_trackers": [old_dt.entity_id]},
+    )
+
+    ws_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="ws_swap",
+        data={CONF_ROUTER_TYPE: ROUTER_TYPE_NONE},
+        options={
+            CONF_AUTO_SYNC_HA_PERSONS: True,
+            CONF_FAST_EVENT_PUSH: True,
+            CONF_PERSON_TAGS: {
+                "d4:5d:64:11:22:33": {
+                    "person_entity_id": "person.assaf",
+                    "person_name": "Assaf",
+                }
+            },
+        },
+    )
+    ws_entry.add_to_hass(hass)
+
+    coord = WiFiSenseCoordinator(hass, ws_entry, router_client=None)
+    coord.grids["default"] = SpatialGrid("default")
+    coord.ap_stats = {
+        "b0:a7:b9:bb:32:30": APStats(
+            mac="b0:a7:b9:bb:32:30", name="Office Deco", area_id="office", floor_id="default"
+        )
+    }
+    coord.router_clients = {
+        "8e:aa:bb:cc:dd:ee": ClientInfo(
+            mac="8e:aa:bb:cc:dd:ee",
+            ip="192.168.1.77",
+            hostname="S23-FE",
+            rssi=-52,
+            ap_mac="b0:a7:b9:bb:32:30",
+            ssid="HomeNet",
+            band="5GHz",
+        )
+    }
+
+    await coord.async_initialize()
+    coord.async_setup_event_listeners()
+
+    # Keyed stably by person.assaf (not static MAC)
+    assert "person.assaf" in coord.localization_engine.trackers
+    tracker = coord.localization_engine.trackers["person.assaf"]
+    assert tracker.mac == "d4:5d:64:11:22:33"
+
+    # Normal person state update with identical device_trackers -> ignored (no loop)
+    hass.states.async_set(
+        "person.assaf",
+        "not_home",
+        {"friendly_name": "Assaf", "device_trackers": [old_dt.entity_id]},
+    )
+    await hass.async_block_till_done()
+    assert tracker.mac == "d4:5d:64:11:22:33"
+
+    # User swaps phone tracker on person.assaf to new S23 FE randomized MAC
+    hass.states.async_set(
+        "person.assaf",
+        "home",
+        {"friendly_name": "Assaf", "device_trackers": [new_dt.entity_id]},
+    )
+    await hass.async_block_till_done()
+
+    assert tracker.mac == "8e:aa:bb:cc:dd:ee"
+    assert tracker.latest_state.is_randomized_mac is True
+    assert tracker.latest_state.mac_resolution_source == "ha_person_sync"
+    assert tracker.latest_state.distance_m is not None
+    assert "8e:aa:bb:cc:dd:ee" in coord.rf_detector.classifier._excluded_macs
+    assert new_dt.entity_id in coord._external_trackers
+
+    # Stale MAC repair raised for old manual tag
+    coord._check_stale_person_macs()
+    assert _issue_exists(hass, ISSUE_STALE_PERSON_MAC, ws_entry.entry_id)
+
+    coord.async_unload_listeners()
+
+
+@pytest.mark.asyncio
+async def test_companion_app_ip_match_bssid_fallback_and_activity_fusion(
+    hass: HomeAssistant,
+) -> None:
+    """Companion App IP recovers rotated randomized MAC; BSSID/RSSI acts as direct fallback."""
+    mobile_entry = MockConfigEntry(domain="mobile_app", entry_id="mob_fusion")
+    mobile_entry.add_to_hass(hass)
+    mobile_dt_id, _ = _setup_mobile_app_device(
+        hass,
+        mobile_entry,
+        device_name="Assaf S23",
+        tracker_state="home",
+        wifi_ip="192.168.1.99",
+        wifi_bssid="b2:a7:b9:bb:32:32",
+        wifi_ssid="HomeNet",
+        wifi_rssi="-54",
+        wifi_freq="5180",
+        detected_activity="walking",
+        is_charging="off",
+    )
+    hass.states.async_set(
+        "person.assaf",
+        "home",
+        {"friendly_name": "Assaf", "device_trackers": [mobile_dt_id]},
+    )
+
+    ws_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="ws_mob",
+        data={CONF_ROUTER_TYPE: ROUTER_TYPE_NONE},
+        options={CONF_AUTO_SYNC_HA_PERSONS: True, CONF_USE_COMPANION_APP: True},
+    )
+    ws_entry.add_to_hass(hass)
+
+    coord = WiFiSenseCoordinator(hass, ws_entry, router_client=None)
+    coord.grids["default"] = SpatialGrid("default")
+    coord.ap_stats = {
+        "b0:a7:b9:bb:32:30": APStats(
+            mac="b0:a7:b9:bb:32:30", name="Office Deco", area_id="office", floor_id="default"
+        )
+    }
+    # Router has a rotated randomized MAC with matching LAN IP!
+    coord.router_clients = {
+        "6e:44:55:66:77:88": ClientInfo(
+            mac="6e:44:55:66:77:88",
+            ip="192.168.1.99",
+            hostname=None,
+            rssi=-60,
+            ap_mac="b0:a7:b9:bb:32:30",
+            ssid="HomeNet",
+            band="5GHz",
+        )
+    }
+
+    await coord.async_initialize()
+    coord._update_person_localizations()
+
+    tracker = coord.localization_engine.trackers["person.assaf"]
+    assert tracker.mac == "6e:44:55:66:77:88"
+    assert tracker.latest_state.mac_resolution_source == "companion_ip_match"
+    assert tracker.latest_state.is_randomized_mac is True
+    assert tracker.latest_state.companion_app_linked is True
+    assert tracker.latest_state.activity == STATE_WALKING
+    # Learned exact BSSID -> AP mapping
+    assert coord._learned_bssid_map["b2:a7:b9:bb:32:32"] == "b0:a7:b9:bb:32:30"
+
+    # Now router drops the client completely -> falls back to direct Companion App BSSID + RSSI
+    coord.router_clients = {}
+    coord._update_person_localizations()
+    coord.data = coord._current_data()
+    assert tracker.has_live_companion_wifi is True
+    assert tracker.latest_state.mac_resolution_source == "companion_direct"
+    assert tracker.latest_state.ap_mac == "b0:a7:b9:bb:32:30"
+    assert tracker.latest_state.rssi == -54
+
+    # Even when router_available is False, person sensors stay available with live Companion Wi-Fi
+    coord.router_client = MagicMock()
+    coord.router_available = False
+    dev_info = DeviceInfo(identifiers={(DOMAIN, "test")})
+    loc_sensor = WifiSensePersonLocationSensor(
+        coord, ws_entry, "person.assaf", "Assaf", dev_info
+    )
+    dt_entity = WifiSenseDeviceTracker(coord, ws_entry, "person.assaf", dev_info)
+    assert loc_sensor.available is True
+    assert dt_entity.available is True
+    assert dt_entity.is_connected is True
+
+
+def test_companion_app_standby_and_immediate_away() -> None:
+    """Companion App holds last room during standby/charging and sets Away immediately when not_home."""
+    tracker = PersonTracker(mac="d4:5d:64:11:22:33", person_entity_id="person.alice", person_name="Alice")
+    t0 = time.time() - (STANDBY_MAX_AGE_S + 120)
+    tracker.latest_state.last_seen_ts = t0
+
+    # Deep sleep while on home Wi-Fi & charging -> holds Stationary instead of Away
+    st = tracker.update(
+        ap_mac=None,
+        rssi=None,
+        floor_id="default",
+        floor_name="Ground Floor",
+        area_id="bedroom",
+        area_name="Bedroom",
+        ap_pos_m=None,
+        grid_width_m=10.0,
+        grid_height_m=10.0,
+        is_connected=False,
+        companion_is_home=True,
+        companion_on_home_wifi=True,
+        companion_is_charging=True,
+        now_ts=time.time(),
+    )
+    assert st.activity == STATE_STATIONARY
+    assert st.confidence > 0.0
+
+    # Leaves home + off home Wi-Fi -> immediate Away without waiting 10m decay
+    tracker.latest_state.last_seen_ts = time.time()
+    st_away = tracker.update(
+        ap_mac=None,
+        rssi=None,
+        floor_id="default",
+        floor_name="Ground Floor",
+        area_id="bedroom",
+        area_name="Bedroom",
+        ap_pos_m=None,
+        grid_width_m=10.0,
+        grid_height_m=10.0,
+        is_connected=False,
+        companion_is_home=False,
+        companion_on_home_wifi=False,
+        now_ts=time.time(),
+    )
+    assert st_away.activity == STATE_AWAY
+    assert st_away.confidence == 0.0
+
+
+@pytest.mark.asyncio
+async def test_opt_in_hostname_fallback(hass: HomeAssistant) -> None:
+    """Hostname fallback is disabled by default and never steals another person's MAC."""
+    ws_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="ws_host",
+        data={CONF_ROUTER_TYPE: ROUTER_TYPE_NONE},
+        options={
+            CONF_AUTO_SYNC_HA_PERSONS: False,
+            CONF_ALLOW_HOSTNAME_FALLBACK: False,
+            CONF_PERSON_TAGS: {
+                "d4:5d:64:11:22:33": {
+                    "person_entity_id": "person.alice",
+                    "person_name": "Alice",
+                }
+            },
+        },
+    )
+    ws_entry.add_to_hass(hass)
+
+    coord = WiFiSenseCoordinator(hass, ws_entry, router_client=None)
+    coord.grids["default"] = SpatialGrid("default")
+    coord.ap_stats = {
+        "b0:a7:b9:bb:32:30": APStats(
+            mac="b0:a7:b9:bb:32:30", name="Living Room Deco", area_id="living_room"
+        )
+    }
+    await coord.async_initialize()
+    tracker = coord.localization_engine.get_tracker_by_person("person.alice")
+    assert tracker is not None
+    tracker.known_hostnames.add("alice-phone")
+
+    coord.router_clients = {
+        "2e:11:22:33:44:55": ClientInfo(
+            mac="2e:11:22:33:44:55",
+            ip="192.168.1.44",
+            hostname="Alice-Phone",
+            rssi=-60,
+            ap_mac="b0:a7:b9:bb:32:30",
+        )
+    }
+
+    # Disabled by default -> does not match
+    coord._update_person_localizations()
+    assert tracker.mac == "d4:5d:64:11:22:33"
+
+    # Enable opt-in fallback -> matches rotated randomized MAC
+    coord.allow_hostname_fallback = True
+    coord._update_person_localizations()
+    assert tracker.mac == "2e:11:22:33:44:55"
+    assert tracker.latest_state.mac_resolution_source == "hostname_fallback"
+
+
+@pytest.mark.asyncio
+async def test_legacy_registry_migration_to_person_key(hass: HomeAssistant) -> None:
+    """Legacy MAC-keyed person entities and devices migrate seamlessly to person.<slug>."""
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+
+    ws_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="ws_mig",
+        data={CONF_ROUTER_TYPE: ROUTER_TYPE_NONE},
+        options={
+            CONF_AUTO_SYNC_HA_PERSONS: True,
+            CONF_PERSON_TAGS: {
+                "d4:5d:64:11:22:33": {
+                    "person_entity_id": "person.alice",
+                    "person_name": "Alice",
+                }
+            },
+        },
+    )
+    ws_entry.add_to_hass(hass)
+    hass.states.async_set(
+        "person.alice", "home", {"friendly_name": "Alice", "device_trackers": []}
+    )
+    mobile_entry = MockConfigEntry(domain="mobile_app", entry_id="mob_mig")
+    mobile_entry.add_to_hass(hass)
+    mob_dt, _ = _setup_mobile_app_device(hass, mobile_entry, device_name="Alice Phone")
+    hass.states.async_set(
+        "person.alice", "home", {"friendly_name": "Alice", "device_trackers": [mob_dt]}
+    )
+
+    old_mac = "d4:5d:64:11:22:33"
+    legacy_dev = dev_reg.async_get_or_create(
+        config_entry_id=ws_entry.entry_id,
+        identifiers={(DOMAIN, f"{ws_entry.entry_id}_person_{old_mac}")},
+        name="WiFiSense — Alice",
+    )
+    legacy_sensor = ent_reg.async_get_or_create(
+        domain="sensor",
+        platform=DOMAIN,
+        unique_id=f"{ws_entry.entry_id}_person_location_{old_mac}",
+        config_entry=ws_entry,
+        device_id=legacy_dev.id,
+    )
+    legacy_tracker = ent_reg.async_get_or_create(
+        domain="device_tracker",
+        platform=DOMAIN,
+        unique_id=f"{ws_entry.entry_id}_tracker_{old_mac}",
+        config_entry=ws_entry,
+        device_id=legacy_dev.id,
+    )
+
+    coord = WiFiSenseCoordinator(hass, ws_entry, router_client=None)
+    await coord.async_initialize()
+    _async_migrate_person_registry_entries(hass, ws_entry, coord)
+
+    # entity_id preserved, unique_id migrated to person.alice
+    migrated_sensor = ent_reg.async_get(legacy_sensor.entity_id)
+    migrated_tracker = ent_reg.async_get(legacy_tracker.entity_id)
+    assert migrated_sensor is not None
+    assert migrated_sensor.unique_id == f"{ws_entry.entry_id}_person_location_person.alice"
+    assert migrated_tracker is not None
+    assert migrated_tracker.unique_id == f"{ws_entry.entry_id}_tracker_person.alice"
+
+    if hasattr(dev_reg, "async_get_device_by_identifier"):
+        migrated_dev = dev_reg.async_get_device_by_identifier(
+            (DOMAIN, f"{ws_entry.entry_id}_person_person.alice"),
+            ws_entry.entry_id,
+        )
+    else:
+        migrated_dev = dev_reg.async_get_device(
+            identifiers={(DOMAIN, f"{ws_entry.entry_id}_person_person.alice")}
+        )
+    assert migrated_dev is not None
+    assert migrated_dev.id == legacy_dev.id
+
+
+@pytest.mark.asyncio
+async def test_options_flow_person_tracking_and_diagnostics(
+    hass: HomeAssistant,
+) -> None:
+    """Options flow exposes new sync/companion controls, randomized MAC warnings, and diagnostics."""
+    hass.states.async_set("person.alice", "home", {"friendly_name": "Alice"})
+    hass.states.async_set(
+        "device_tracker.alice_rand",
+        "home",
+        {"mac": "8e:11:22:33:44:55", "friendly_name": "Alice S23"},
+    )
+
+    ws_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="ws_opt_p",
+        data={CONF_ROUTER_TYPE: ROUTER_TYPE_NONE},
+        options={},
+    )
+    ws_entry.add_to_hass(hass)
+
+    coord = WiFiSenseCoordinator(hass, ws_entry, router_client=None)
+    tracker = coord.localization_engine.configure_person(
+        mac="8e:11:22:33:44:55",
+        person_entity_id="person.alice",
+        person_name="Alice",
+        tracker_key="person.alice",
+    )
+    tracker.set_active_mac("8e:11:22:33:44:55", source="ha_person_sync", is_randomized=True)
+    hass.data.setdefault(DOMAIN, {})[ws_entry.entry_id] = {"coordinator": coord}
+
+    # Check diagnostics includes person_sync_summary
+    diag = await async_get_config_entry_diagnostics(hass, ws_entry)
+    assert "person_sync_summary" in diag
+    assert diag["person_sync_summary"]["person.alice"]["is_randomized_mac"] is True
+    assert diag["person_sync_summary"]["person.alice"]["active_mac"] == "8e:11:22:33:44:55"
+
+    # Check options flow form and placeholders
+    opt = await hass.config_entries.options.async_init(ws_entry.entry_id)
+    form = await hass.config_entries.options.async_configure(
+        opt["flow_id"], {"next_step_id": "person_tracking"}
+    )
+    assert form["type"] == data_entry_flow.FlowResultType.FORM
+    placeholders = form["description_placeholders"]
+    assert "sync_summary" in placeholders
+    assert "randomized_warning" in placeholders
+    assert "Randomized" in placeholders["randomized_warning"]
+    assert "client_legend" in placeholders
+    assert "client_count" in placeholders
+
+    saved = await hass.config_entries.options.async_configure(
+        form["flow_id"],
+        {
+            CONF_AUTO_SYNC_HA_PERSONS: True,
+            CONF_USE_COMPANION_APP: True,
+            CONF_ALLOW_HOSTNAME_FALLBACK: True,
+            CONF_STALE_MAC_THRESHOLD_HOURS: 12,
+            CONF_EXCLUDED_PERSONS: [],
+        },
+    )
+    assert saved["type"] == data_entry_flow.FlowResultType.CREATE_ENTRY
+    assert saved["data"][CONF_ALLOW_HOSTNAME_FALLBACK] is True
+    assert saved["data"][CONF_STALE_MAC_THRESHOLD_HOURS] == 12
+    await asyncio.sleep(0)

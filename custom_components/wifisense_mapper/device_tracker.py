@@ -62,9 +62,24 @@ async def async_setup_entry(
     track_all = entry.options.get("track_all_clients", False)
     tracked_macs: list[str] = list(entry.options.get("tracked_client_macs", []))
     person_tags: dict[str, Any] = entry.options.get(CONF_PERSON_TAGS, {})
+
+    engine_trackers = getattr(coordinator, "localization_engine", None)
+    person_tracker_map = engine_trackers.trackers if engine_trackers else {}
+    covered_person_macs: set[str] = set()
+    for p_tracker in person_tracker_map.values():
+        covered_person_macs.update(m.lower() for m in getattr(p_tracker, "known_macs", set()))
+        if p_tracker.mac:
+            covered_person_macs.add(p_tracker.mac.lower())
+
+    valid_tracker_keys: set[str] = set(person_tracker_map.keys())
+    for tm in tracked_macs:
+        valid_tracker_keys.add(tm.lower().replace("-", ":").replace(".", ":"))
     for pm in person_tags:
-        if pm not in tracked_macs:
-            tracked_macs.append(pm)
+        norm_pm = pm.lower().replace("-", ":").replace(".", ":")
+        if norm_pm not in covered_person_macs:
+            valid_tracker_keys.add(norm_pm)
+            if pm not in tracked_macs:
+                tracked_macs.append(pm)
 
     # 1. Automatically prune previously registered tracker entities that are no longer wanted
     existing_entries = er.async_entries_for_config_entry(ent_reg, entry.entry_id)
@@ -73,12 +88,12 @@ async def async_setup_entry(
             entity_entry.domain == "device_tracker"
             and entity_entry.unique_id.startswith(f"{entry.entry_id}_tracker_")
         ):
-            mac = entity_entry.unique_id.replace(f"{entry.entry_id}_tracker_", "")
-            if not track_all and mac not in tracked_macs:
+            key = entity_entry.unique_id.replace(f"{entry.entry_id}_tracker_", "")
+            if not track_all and key not in valid_tracker_keys and key not in tracked_macs:
                 _LOGGER.info(
                     "Auto-removing unwanted device tracker entity: %s (%s)",
                     entity_entry.entity_id,
-                    mac,
+                    key,
                 )
                 ent_reg.async_remove(entity_entry.entity_id)
 
@@ -94,20 +109,39 @@ async def async_setup_entry(
                 dev_reg.async_remove_device(dev.id)
                 break
 
-    if not track_all and not tracked_macs:
+    if not track_all and not valid_tracker_keys:
         _LOGGER.debug(
             "WiFi device tracking disabled by default to prevent entity clutter. Cleaned up old entries."
         )
         return
 
-    # Create trackers for clients: unified with person sensors when tagged
+    # Create trackers: person-keyed trackers first, then standalone/client trackers
     entities: list[TrackerEntity] = []
+    seen_keys: set[str] = set()
     seen_macs: set[str] = set()
+
+    for tracker_key, p_tracker in person_tracker_map.items():
+        if tracker_key in seen_keys:
+            continue
+        seen_keys.add(tracker_key)
+        active_mac = p_tracker.mac or tracker_key
+        if ":" in active_mac:
+            seen_macs.add(active_mac.lower())
+        seen_macs.update(m.lower() for m in getattr(p_tracker, "known_macs", set()))
+        client = coordinator.router_clients.get(active_mac)
+        label = client.hostname if client and client.hostname else None
+        device_info = _person_device_info(
+            entry, tracker_key, p_tracker.person_name, device_label=label
+        )
+        entities.append(
+            WifiSenseDeviceTracker(coordinator, entry, tracker_key, device_info)
+        )
 
     for mac in tracked_macs:
         norm_mac = mac.lower().replace("-", ":").replace(".", ":")
-        if norm_mac in seen_macs:
+        if norm_mac in seen_keys or norm_mac in seen_macs:
             continue
+        seen_keys.add(norm_mac)
         seen_macs.add(norm_mac)
         client = coordinator.router_clients.get(
             norm_mac
@@ -187,17 +221,46 @@ class WifiSenseDeviceTracker(CoordinatorEntity[WiFiSenseCoordinator], TrackerEnt
     def device_info(self) -> DeviceInfo:
         return self._device_info
 
+    def _active_mac(self) -> str:
+        """Return the active resolved MAC for this tracker (supports dynamic person sync)."""
+        person_tracking = (self.coordinator.data or {}).get("person_tracking", {})
+        p_state = person_tracking.get(self._mac)
+        if p_state and getattr(p_state, "mac", ""):
+            return str(p_state.mac)
+        return self._mac
+
     @property
     def available(self) -> bool:
-        """Mark unavailable when router telemetry cannot be polled."""
-        return super().available and (
-            self.coordinator.router_client is None or self.coordinator.router_available
+        """Mark unavailable when router telemetry cannot be polled and no Companion Wi-Fi is live."""
+        if not super().available:
+            return False
+        if (
+            self.coordinator.router_client is None
+            or self.coordinator.router_available
+        ):
+            return True
+        engine = getattr(self.coordinator, "localization_engine", None)
+        tracker = (
+            engine.get_tracker(self._mac)
+            if (engine and hasattr(engine, "get_tracker"))
+            else None
         )
+        return bool(tracker and getattr(tracker, "has_live_companion_wifi", False))
 
     @property
     def is_connected(self) -> bool:
-        """Return True if the device is currently associated."""
-        return self._mac in self.coordinator.router_clients
+        """Return True if the device is currently associated or tracked home."""
+        active_mac = self._active_mac()
+        if active_mac in self.coordinator.router_clients:
+            return True
+        person_tracking = (self.coordinator.data or {}).get("person_tracking", {})
+        p_state = person_tracking.get(self._mac)
+        return bool(
+            p_state
+            and p_state.activity != "Away"
+            and p_state.confidence > 0.0
+            and p_state.mac_resolution_source == "companion_direct"
+        )
 
     @property
     def latitude(self) -> float | None:
@@ -217,7 +280,7 @@ class WifiSenseDeviceTracker(CoordinatorEntity[WiFiSenseCoordinator], TrackerEnt
                 return "not_home"
             return p_state.area_name
 
-        client = self.coordinator.router_clients.get(self._mac)
+        client = self.coordinator.router_clients.get(self._active_mac())
         if client is None:
             return "not_home"
 
@@ -241,8 +304,9 @@ class WifiSenseDeviceTracker(CoordinatorEntity[WiFiSenseCoordinator], TrackerEnt
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        attrs: dict[str, Any] = {"mac": self._mac}
-        client = self.coordinator.router_clients.get(self._mac)
+        active_mac = self._active_mac()
+        attrs: dict[str, Any] = {"mac": active_mac}
+        client = self.coordinator.router_clients.get(active_mac)
         if client:
             ap_obj = self.coordinator.ap_stats.get(client.ap_mac or "")
             attrs.update(
@@ -270,6 +334,11 @@ class WifiSenseDeviceTracker(CoordinatorEntity[WiFiSenseCoordinator], TrackerEnt
                     "y_pct": round(p_state.y_pct, 1),
                     "confidence": round(p_state.confidence, 2),
                     "speed_mps": round(p_state.speed_mps, 2),
+                    "known_macs": list(p_state.known_macs),
+                    "is_randomized_mac": p_state.is_randomized_mac,
+                    "mac_resolution_source": p_state.mac_resolution_source,
+                    "companion_app_linked": p_state.companion_app_linked,
+                    "companion_indicators": dict(p_state.companion_indicators),
                 }
             )
 

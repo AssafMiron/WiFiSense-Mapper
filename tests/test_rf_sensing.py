@@ -13,8 +13,8 @@ def test_stationary_device_classifier() -> None:
     """Test stationary device classifier distinguishing static IoT from roaming phones."""
     classifier = StationaryDeviceClassifier(observation_window_sec=600.0)
 
-    # 1. Device seen on single AP multiple times (e.g. smart plug)
-    plug_mac = "aa:bb:cc:11:22:33"
+    # 1. Device seen on single AP multiple times (e.g. smart plug, universal MAC)
+    plug_mac = "b0:a7:b9:11:22:33"
     ap1_mac = "11:22:33:44:55:66"
     t0 = 1000.0
 
@@ -25,7 +25,7 @@ def test_stationary_device_classifier() -> None:
     assert classifier.is_stationary(plug_mac)
 
     # 2. Roaming phone moving between AP1 and AP2
-    phone_mac = "aa:bb:cc:99:88:77"
+    phone_mac = "d4:5d:64:99:88:77"
     ap2_mac = "22:33:44:55:66:77"
 
     classifier.record_client(phone_mac, ap1_mac, now=t0)
@@ -43,7 +43,7 @@ def test_stationary_device_classifier() -> None:
 def test_stationary_device_dwell_time() -> None:
     """Verify device requires minimum dwell duration before auto-classification as stationary."""
     classifier = StationaryDeviceClassifier(min_dwell_sec=180.0, min_samples=2)
-    plug_mac = "aa:bb:cc:11:22:33"
+    plug_mac = "b0:a7:b9:11:22:33"
     ap_mac = "11:22:33:44:55:66"
     t0 = 1000.0
 
@@ -183,7 +183,7 @@ def test_stationary_client_rf_sensing() -> None:
     """Test RF disturbance sensing using stationary Wi-Fi client links."""
     detector = RFPerturbationDetector(sensitivity="high", min_consecutive=1)
 
-    client_mac = "aa:bb:cc:dd:ee:ff"
+    client_mac = "d4:5d:64:dd:ee:ff"
     ap_mac = "11:22:33:44:55:66"
     area_id = "kitchen"
     t = 2000.0

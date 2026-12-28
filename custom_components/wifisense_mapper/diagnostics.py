@@ -73,6 +73,22 @@ async def async_get_config_entry_diagnostics(
         )
 
         coverage = coordinator.get_area_coverage_summary()
+        person_sync_summary: dict[str, Any] = {}
+        engine = getattr(coordinator, "localization_engine", None)
+        if engine and getattr(engine, "trackers", None):
+            for key, tracker in engine.trackers.items():
+                st = tracker.latest_state
+                person_sync_summary[key] = {
+                    "person_entity_id": st.person_entity_id,
+                    "person_name": st.person_name,
+                    "active_mac": st.mac,
+                    "is_randomized_mac": st.is_randomized_mac,
+                    "mac_resolution_source": st.mac_resolution_source,
+                    "known_macs": list(st.known_macs),
+                    "synced_device_trackers": list(st.synced_device_trackers),
+                    "companion_app_linked": st.companion_app_linked,
+                    "companion_indicators": dict(st.companion_indicators),
+                }
         diag.update(
             {
                 "router_host": effective_host,
@@ -91,6 +107,7 @@ async def async_get_config_entry_diagnostics(
                 "vacuum_source_count": len(coordinator.vacuum_sources),
                 "floors_configured": list(coordinator.grids.keys()),
                 "active_issues": sorted(coordinator.active_issues),
+                "person_sync_summary": person_sync_summary,
                 "coverage_summary": coverage,
                 "recent_logs": coordinator.get_recent_logs(max_lines=30),
             }

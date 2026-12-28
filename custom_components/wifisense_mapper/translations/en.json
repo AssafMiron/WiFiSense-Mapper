@@ -65,7 +65,21 @@
       },
       "person_tracking": {
         "title": "Person Tag & Wearable Mapping",
-        "description": "Assign discovered WiFi devices (smartwatches, phones, or ESP32 tags) to Home Assistant Person entities for real-time indoor room localization, micro-zones, and activity tracking."
+        "description": "WiFiSense automatically syncs Home Assistant person entities that have Wi-Fi or Companion App trackers, handles phone swaps and randomized MAC addresses, and lets you add manual device tags below.\n\n**Synced Persons:**\n{sync_summary}{randomized_warning}",
+        "data": {
+          "auto_sync_ha_persons": "Auto-sync Home Assistant person entities",
+          "use_companion_app_sensors": "Use HA Companion App (mobile_app) Wi-Fi & activity sensors",
+          "allow_hostname_fallback": "Allow hostname fallback for rotated randomized MACs",
+          "stale_mac_threshold_hours": "Stale MAC warning threshold (hours)",
+          "excluded_persons": "Exclude person entities from auto-sync"
+        },
+        "data_description": {
+          "auto_sync_ha_persons": "Automatically discover and sync all Home Assistant person entities that have a Wi-Fi/router or Companion App tracker attached.",
+          "use_companion_app_sensors": "Read Companion App Wi-Fi IP, BSSID, SSID, signal strength, activity, and charging sensors to recover rotated randomized MACs and prevent false Away states.",
+          "allow_hostname_fallback": "Opt-in fallback: if a known MAC disappears and a new randomized MAC appears with the same device hostname, bind it automatically.",
+          "stale_mac_threshold_hours": "Raise a Repair warning if a manually tagged MAC is unseen for this many hours while the linked person is home.",
+          "excluded_persons": "Select any Home Assistant person entities you do not want WiFiSense to track automatically."
+        }
       },
       "general": {
         "title": "General Settings",
@@ -147,6 +161,10 @@
     "no_areas_configured": {
       "title": "No Home Assistant Areas configured",
       "description": "WiFiSense Mapper did not find any Areas in Home Assistant.\n\nRoom presence, RF motion, and area coverage entities cannot be created until you define Areas under **Settings → Areas, Labels & Zones** and reload WiFiSense Mapper."
+    },
+    "stale_person_mac": {
+      "title": "{count} stale person MAC mapping(s) detected",
+      "description": "One or more manually tagged Wi-Fi MAC addresses appear outdated while the linked person is home or active on another device: **{details}**.\n\nPhone replacements or randomized (private) Wi-Fi MAC addresses commonly cause stale mappings. Open **Settings → Devices & Services → WiFiSense Mapper → Configure → Person Tag Mapping & Wearables** to update or remove old tags."
     }
   },
   "entity": {
