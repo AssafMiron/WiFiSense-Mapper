@@ -18,7 +18,7 @@ Images update after each coordinator refresh cycle.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from homeassistant.components.image import ImageEntity
@@ -92,7 +92,7 @@ class HeatmapImageEntity(CoordinatorEntity[WiFiSenseCoordinator], ImageEntity):
         self._attr_name = f"{layer.replace('_', ' ').title()} Heatmap"
         self._attr_device_info = device_info
         self._image_bytes: bytes | None = None
-        self._image_last_updated: datetime = datetime.now(timezone.utc)
+        self._image_last_updated: datetime = datetime.now(UTC)
 
     @property
     def image_last_updated(self) -> datetime:
@@ -115,7 +115,7 @@ class HeatmapImageEntity(CoordinatorEntity[WiFiSenseCoordinator], ImageEntity):
 
         if new_bytes is not None and new_bytes != self._image_bytes:
             self._image_bytes = new_bytes
-            self._image_last_updated = datetime.now(timezone.utc)
+            self._image_last_updated = datetime.now(UTC)
 
         super()._handle_coordinator_update()
 

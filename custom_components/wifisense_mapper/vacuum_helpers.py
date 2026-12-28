@@ -274,8 +274,6 @@ async def async_fetch_map_image(hass: HomeAssistant, entity_id: str) -> bytes | 
     The returned image is passed to the spatial engine for alignment;
     it is NOT stored in entity state — only the rendered heatmap overlay is.
     """
-    import asyncio
-
     state = hass.states.get(entity_id)
     if state is None:
         _LOGGER.debug("Vacuum map entity %s not found in state machine", entity_id)
@@ -316,7 +314,7 @@ async def async_fetch_map_image(hass: HomeAssistant, entity_id: str) -> bytes | 
 
             image = await async_get_image(hass, entity_id, timeout=10)
             return image.content if image else None
-    except asyncio.TimeoutError:
+    except TimeoutError:
         _LOGGER.warning("Timeout fetching map image from %s", entity_id)
     except Exception as exc:  # noqa: BLE001
         _LOGGER.warning("Error fetching map image from %s: %s", entity_id, exc)

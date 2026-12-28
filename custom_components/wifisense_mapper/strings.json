@@ -125,7 +125,7 @@
       "description": "WiFiSense Mapper cannot reach your **{router_type}** router at **{host}** ({error}).\n\nPresence, RSSI, RF motion, and device tracker entities are marked `unavailable` until connectivity is restored.\n\n**How to fix:**\n1. Check the router's current IP address (e.g. in the TP-Link Deco app — it may have changed via DHCP).\n2. Go to **Settings → Devices & Services → WiFiSense Mapper → ⋮ → Reconfigure** and update the IP address and credentials.\n3. Set a static **DHCP reservation** for the main router on your gateway/ISP router to prevent this from happening again."
     },
     "companion_integration_unreachable": {
-      "title": "Companion integration '{integration}' unreachable ({host})",
+      "title": "Companion integration {integration} unreachable ({host})",
       "description": "WiFiSense Mapper relies on the **{integration}** integration (configured host: **{host}**), which is currently failing or reporting all device trackers as unavailable ({error}).\n\nPresence, RSSI, RF motion, and device tracker entities are marked `unavailable` until **{integration}** recovers.\n\n**How to fix:**\n1. Check **Settings → System → Logs** for connection errors from `{integration}`.\n2. Verify your router's current IP address (e.g. in the TP-Link Deco app — it may have changed via DHCP).\n3. Update the IP address in **{integration}** (and in **WiFiSense Mapper → ⋮ → Reconfigure** if needed).\n4. Set a static **DHCP reservation** for the main router on your gateway/ISP router."
     },
     "router_missing_credentials": {
