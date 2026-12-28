@@ -167,3 +167,17 @@ class RouterClient(ABC):
         if _MAC_REGEX.fullmatch(cleaned):
             return cleaned
         return ""
+
+    @staticmethod
+    def is_randomized_mac(mac: str) -> bool:
+        """Return True if the MAC has the IEEE 802 locally administered unicast bit set.
+
+        Locally administered unicast addresses have bit 1 (0x02) set and bit 0 (0x01)
+        cleared in the first octet, meaning the second hex digit is 2, 6, a, or e.
+        Modern iOS and Android devices use these for private/randomized Wi-Fi MACs.
+        """
+        norm = RouterClient.normalize_mac(mac)
+        if not norm:
+            return False
+        first_octet = int(norm[:2], 16)
+        return bool((first_octet & 0x02) and not (first_octet & 0x01))
