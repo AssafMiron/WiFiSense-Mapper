@@ -24,6 +24,11 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
 
+from ..const import (
+    ISSUE_COMPANION_UNREACHABLE,
+    ISSUE_ROUTER_MISSING_CREDENTIALS,
+    ISSUE_ROUTER_UNREACHABLE,
+)
 from .base import APStats, ClientInfo, RouterClient
 
 if TYPE_CHECKING:
@@ -46,11 +51,57 @@ class DecoClient(RouterClient):
         self._hass = hass
         self._bridge_mode: bool = False
         self._client: Any = None  # tplinkrouterc6u.TPLinkDecoClient
+        self._last_node_fetch_error: Exception | None = None
+        self._companion_host: str = ""
+        self._bridge_activated_logged: bool = False
 
     @property
     def is_bridge_mode(self) -> bool:
         """Return True if operating in HA Entity Bridge mode."""
         return self._bridge_mode
+
+    @property
+    def companion_integration(self) -> str | None:
+        """Return the companion integration domain when in HA Bridge mode."""
+        return "tplink_deco" if self._bridge_mode else None
+
+    @property
+    def effective_host(self) -> str:
+        """Return the effective Deco host/IP (companion entry host in bridge mode)."""
+        return self._companion_host or self.host
+
+    def _get_companion_host_and_failed_entries(self) -> tuple[str, list[Any]]:
+        """Inspect HA tplink_deco config entries for configured host and failed states."""
+        if self._hass is None:
+            return ("", [])
+
+        from homeassistant.config_entries import ConfigEntryState
+
+        from ..router_discovery import clean_host
+
+        failed_states = {
+            ConfigEntryState.SETUP_RETRY,
+            ConfigEntryState.SETUP_ERROR,
+            ConfigEntryState.MIGRATION_ERROR,
+        }
+        host = ""
+        failed_entries: list[Any] = []
+        for entry in self._hass.config_entries.async_entries("tplink_deco"):
+            data: dict[str, Any] = dict(entry.data) if entry.data else {}
+            raw_host = (
+                data.get("host")
+                or data.get("ip")
+                or data.get("router_host")
+                or entry.title
+                or ""
+            )
+            cleaned = clean_host(raw_host)
+            if cleaned and not host:
+                host = cleaned
+            if entry.state in failed_states:
+                failed_entries.append(entry)
+
+        return (host, failed_entries)
 
     async def async_connect(self) -> bool:
         """Authenticate or activate bridge mode.
@@ -59,6 +110,9 @@ class DecoClient(RouterClient):
         HA Entity Bridge mode to avoid the 1-session admin lockout.
         Priority 2: Direct authentication via tplinkrouterc6u in an executor.
         """
+        self.last_error = None
+        self.connection_issue_type = None
+
         # 1. Check for HA Bridge mode
         if self._hass is not None:
             has_deco_entries = any(
@@ -67,19 +121,27 @@ class DecoClient(RouterClient):
             )
             has_deco_component = "tplink_deco" in self._hass.config.components
             if has_deco_entries or has_deco_component:
+                companion_host, _failed = self._get_companion_host_and_failed_entries()
+                if companion_host:
+                    self._companion_host = companion_host
                 self._bridge_mode = True
                 self._connected = True
-                _LOGGER.info(
-                    "TP-Link Deco HA bridge active — reading from HA entity states "
-                    "(avoids Deco admin session lockouts)."
-                )
+                if not self._bridge_activated_logged:
+                    self._bridge_activated_logged = True
+                    _LOGGER.info(
+                        "TP-Link Deco HA bridge active — reading from HA entity states "
+                        "(avoids Deco admin session lockouts)."
+                    )
                 return True
 
         # 2. Fallback to direct credentials connection
         if not self.host or not self.password:
-            _LOGGER.debug(
-                "No direct Deco credentials and no tplink_deco integration found in HA."
+            self.connection_issue_type = ISSUE_ROUTER_MISSING_CREDENTIALS
+            self.last_error = (
+                "Missing Deco router host or admin password and no tplink_deco "
+                "integration found in Home Assistant."
             )
+            _LOGGER.warning("%s", self.last_error)
             self._connected = False
             return False
 
@@ -90,12 +152,17 @@ class DecoClient(RouterClient):
             _LOGGER.debug("Connected directly to Deco at %s", self.host)
             return True
         except ImportError:
+            self.connection_issue_type = ISSUE_ROUTER_UNREACHABLE
+            self.last_error = "Required library 'tplinkrouterc6u' is not installed."
             _LOGGER.error(
                 "tplinkrouterc6u package not installed. "
                 "Add 'tplinkrouterc6u>=4.3.0' to requirements."
             )
+            self._connected = False
             return False
         except Exception as exc:  # noqa: BLE001
+            self.connection_issue_type = ISSUE_ROUTER_UNREACHABLE
+            self.last_error = f"Cannot connect to Deco router at {self.host}: {exc}"
             _LOGGER.warning(
                 "Failed to connect directly to Deco at %s: %s", self.host, exc
             )
@@ -129,8 +196,14 @@ class DecoClient(RouterClient):
             raw = await asyncio.get_event_loop().run_in_executor(
                 None, self._get_clients_sync
             )
+            self.last_error = None
+            self.connection_issue_type = None
             return raw
         except Exception as exc:  # noqa: BLE001
+            self.connection_issue_type = ISSUE_ROUTER_UNREACHABLE
+            self.last_error = (
+                f"Error communicating with Deco router at {self.host}: {exc}"
+            )
             _LOGGER.warning("Error fetching Deco clients directly: %s", exc)
             self._connected = False  # Force re-auth on next poll
             return []
@@ -154,6 +227,7 @@ class DecoClient(RouterClient):
         """Directly fetch Deco mesh nodes via admin/device?form=device_list."""
         import json
 
+        self._last_node_fetch_error = None
         nodes: list[dict[str, Any]] = []
         if hasattr(self._client, "request"):
             try:
@@ -166,6 +240,7 @@ class DecoClient(RouterClient):
                     if isinstance(raw_list, list) and raw_list:
                         nodes = raw_list
             except Exception as exc:  # noqa: BLE001
+                self._last_node_fetch_error = exc
                 _LOGGER.warning("Direct Deco device_list request failed: %s", exc)
 
         if not nodes:
@@ -185,6 +260,8 @@ class DecoClient(RouterClient):
                         for n in cached
                     ]
             except Exception as exc:  # noqa: BLE001
+                if self._last_node_fetch_error is None:
+                    self._last_node_fetch_error = exc
                 _LOGGER.debug("get_firmware fallback failed: %s", exc)
 
         return nodes
@@ -298,6 +375,8 @@ class DecoClient(RouterClient):
 
         # Per-node query loop (yields exact AP association and RSSI)
         seen_clients: dict[str, ClientInfo] = {}
+        any_api_call_succeeded = False
+        last_api_error: Exception | None = self._last_node_fetch_error
 
         if nodes and hasattr(self._client, "request"):
             for node in nodes:
@@ -322,6 +401,8 @@ class DecoClient(RouterClient):
                         resp = self._client.request(
                             "admin/client?form=client_list", payload, ignore_errors=True
                         )
+                        if isinstance(resp, dict):
+                            any_api_call_succeeded = True
                         if isinstance(resp, dict) and "client_list" in resp:
                             raw_clients = resp.get("client_list", [])
                             if isinstance(raw_clients, list):
@@ -335,6 +416,7 @@ class DecoClient(RouterClient):
                                         seen_clients[client_info.mac] = client_info
                                 break
                     except Exception as exc:  # noqa: BLE001
+                        last_api_error = exc
                         _LOGGER.debug(
                             "Per-node client_list failed for node %s (%s): %s",
                             node_mac,
@@ -352,6 +434,7 @@ class DecoClient(RouterClient):
                     "admin/client?form=client_list", payload, ignore_errors=True
                 )
                 if isinstance(resp, dict):
+                    any_api_call_succeeded = True
                     raw_clients = resp.get("client_list", [])
                     if isinstance(raw_clients, list) and raw_clients:
                         for item in raw_clients:
@@ -363,12 +446,14 @@ class DecoClient(RouterClient):
                             if client_info and client_info.mac:
                                 seen_clients[client_info.mac] = client_info
             except Exception as exc:  # noqa: BLE001
+                last_api_error = exc
                 _LOGGER.debug("Global client_list request failed: %s", exc)
 
         # Secondary fallback: try get_status() if direct request yielded nothing
         if not seen_clients and hasattr(self._client, "get_status"):
             try:
                 status = self._client.get_status()
+                any_api_call_succeeded = True
                 raw_devices = (
                     getattr(status, "devices", None)
                     or getattr(status, "clients", [])
@@ -381,7 +466,15 @@ class DecoClient(RouterClient):
                     if client_info and client_info.mac:
                         seen_clients[client_info.mac] = client_info
             except Exception as exc:  # noqa: BLE001
+                last_api_error = exc
                 _LOGGER.debug("Deco get_status fallback failed: %s", exc)
+
+        if (
+            not seen_clients
+            and not any_api_call_succeeded
+            and last_api_error is not None
+        ):
+            raise last_api_error
 
         return list(seen_clients.values())
 
@@ -560,13 +653,16 @@ class DecoClient(RouterClient):
 
     async def async_get_ap_stats(self) -> list[APStats]:
         """Return per-Deco-node statistics."""
-        if (
-            not self._connected or (not self._bridge_mode and self._client is None)
-        ) and not await self.async_connect():
-            return []
-
+        # In HA Bridge mode, read AP nodes from the HA Device Registry even if
+        # companion trackers are currently unavailable so AP entities remain
+        # registered (and can report unavailable instead of disappearing).
         if self._bridge_mode and self._hass is not None:
             return self._get_ap_stats_from_ha_bridge()
+
+        if (
+            not self._connected or self._client is None
+        ) and not await self.async_connect():
+            return []
 
         try:
             return await asyncio.get_event_loop().run_in_executor(
@@ -574,7 +670,12 @@ class DecoClient(RouterClient):
             )
 
         except Exception as exc:  # noqa: BLE001
+            self.connection_issue_type = ISSUE_ROUTER_UNREACHABLE
+            self.last_error = (
+                f"Error communicating with Deco router at {self.host}: {exc}"
+            )
             _LOGGER.warning("Error fetching Deco AP stats directly: %s", exc)
+            self._connected = False
             return []
 
     def _get_ha_deco_node_map(self) -> dict[str, str]:
@@ -639,15 +740,26 @@ class DecoClient(RouterClient):
         ent_reg = er.async_get(self._hass)
         node_map = self._get_ha_deco_node_map()
         result: dict[str, ClientInfo] = {}
+        total_trackers = 0
+        available_trackers = 0
+        unavailable_trackers = 0
+        missing_state_trackers = 0
 
         for entry in get_entity_entries(ent_reg):
             if entry.domain != "device_tracker" or entry.platform != "tplink_deco":
                 continue
 
+            total_trackers += 1
             state = self._hass.states.get(entry.entity_id)
             if state is None:
+                missing_state_trackers += 1
                 continue
 
+            if state.state in ("unavailable", "unknown"):
+                unavailable_trackers += 1
+                continue
+
+            available_trackers += 1
             attrs = state.attributes
             mac_raw = attrs.get("mac") or entry.unique_id or ""
             if not mac_raw:
@@ -743,6 +855,36 @@ class DecoClient(RouterClient):
                 },
             )
 
+        companion_host, failed_entries = self._get_companion_host_and_failed_entries()
+        if companion_host:
+            self._companion_host = companion_host
+
+        if available_trackers == 0 and (total_trackers > 0 or failed_entries):
+            host_label = self._companion_host or self.host or "configured host"
+            self._connected = False
+            self.connection_issue_type = ISSUE_COMPANION_UNREACHABLE
+            if failed_entries and total_trackers == 0:
+                entry_states = ", ".join(str(e.state) for e in failed_entries)
+                self.last_error = (
+                    f"Companion integration 'tplink_deco' at {host_label} failed setup "
+                    f"(state: {entry_states})."
+                )
+            else:
+                extra_missing = (
+                    f" ({missing_state_trackers} missing state)"
+                    if missing_state_trackers
+                    else ""
+                )
+                self.last_error = (
+                    f"All {unavailable_trackers}/{total_trackers} 'tplink_deco' "
+                    f"device_tracker entities are unavailable/unknown{extra_missing} "
+                    f"(configured host: {host_label})."
+                )
+            return []
+
+        self._connected = True
+        self.last_error = None
+        self.connection_issue_type = None
         _LOGGER.debug("Deco HA bridge harvested %d clients", len(result))
         return list(result.values())
 

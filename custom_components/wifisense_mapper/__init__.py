@@ -49,6 +49,7 @@ from .coordinator import WiFiSenseCoordinator
 from .engine.baseline import BaselineLearner
 from .engine.grid import SpatialGrid
 from .engine.vacuum_align import VacuumMapAligner
+from .issues import async_clear_all_entry_issues
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -142,6 +143,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return unloaded
 
 
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove persisted repair issues when a config entry is deleted."""
+    async_clear_all_entry_issues(hass, entry.entry_id)
+
+
 # ─── Router client factory ────────────────────────────────────────────────────
 
 
@@ -189,7 +195,11 @@ async def _load_persisted_state(
         try:
             coordinator.grids[floor_id] = SpatialGrid.from_dict(gd)
         except Exception as exc:  # noqa: BLE001
-            _LOGGER.warning("Failed to restore grid for floor %s: %s", floor_id, exc)
+            _LOGGER.warning(
+                "Failed to restore grid for floor %s (%s); starting with a fresh grid",
+                floor_id,
+                exc,
+            )
 
     baseline_data = await stores["baselines"].async_load() or {}
     for floor_id, bd in baseline_data.items():
@@ -197,7 +207,9 @@ async def _load_persisted_state(
             coordinator.baselines[floor_id] = BaselineLearner.from_dict(bd)
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning(
-                "Failed to restore baseline for floor %s: %s", floor_id, exc
+                "Failed to restore baseline for floor %s (%s); starting with a fresh baseline",
+                floor_id,
+                exc,
             )
 
     calibration_data = await stores["calibration"].async_load() or {}
@@ -206,7 +218,9 @@ async def _load_persisted_state(
             coordinator.aligners[floor_id] = VacuumMapAligner.from_dict(cd)
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning(
-                "Failed to restore calibration for floor %s: %s", floor_id, exc
+                "Failed to restore calibration for floor %s (%s); recalibration may be needed",
+                floor_id,
+                exc,
             )
 
     _LOGGER.debug(
@@ -225,15 +239,18 @@ async def _save_persisted_state(
     """Persist grids, baselines, and calibration to HA storage."""
     stores = _build_stores(hass, entry)
 
-    await stores["grids"].async_save(
-        {fid: grid.to_dict() for fid, grid in coordinator.grids.items()}
-    )
-    await stores["baselines"].async_save(
-        {fid: bl.to_dict() for fid, bl in coordinator.baselines.items()}
-    )
-    await stores["calibration"].async_save(
-        {fid: al.to_dict() for fid, al in coordinator.aligners.items()}
-    )
+    payloads = {
+        "grids": {fid: grid.to_dict() for fid, grid in coordinator.grids.items()},
+        "baselines": {fid: bl.to_dict() for fid, bl in coordinator.baselines.items()},
+        "calibration": {fid: al.to_dict() for fid, al in coordinator.aligners.items()},
+    }
+    for key, payload in payloads.items():
+        try:
+            await stores[key].async_save(payload)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.error(
+                "Failed to persist WiFiSense %s state to HA storage: %s", key, exc
+            )
     _LOGGER.debug("WiFiSense state persisted to HA storage")
 
 

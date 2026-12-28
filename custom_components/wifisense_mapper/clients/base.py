@@ -105,11 +105,28 @@ class RouterClient(ABC):
         self.username = username
         self.password = password
         self._connected: bool = False
+        self.last_error: str | None = None
+        self.connection_issue_type: str | None = None
 
     @property
     def is_connected(self) -> bool:
         """Return True if the client is currently authenticated/connected."""
         return self._connected
+
+    @property
+    def is_bridge_mode(self) -> bool:
+        """Return True if operating by bridging another HA integration."""
+        return False
+
+    @property
+    def companion_integration(self) -> str | None:
+        """Return the companion HA integration domain when in bridge mode."""
+        return None
+
+    @property
+    def effective_host(self) -> str:
+        """Return the effective router host/IP used for diagnostics."""
+        return self.host
 
     @abstractmethod
     async def async_connect(self) -> bool:

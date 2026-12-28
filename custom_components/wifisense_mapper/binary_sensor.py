@@ -150,6 +150,23 @@ class PresenceBinarySensor(WiFiSenseBaseBinary):
         self._attr_suggested_area = area_name
 
     @property
+    def available(self) -> bool:
+        """Mark unavailable when router is unreachable and no local CSI node is online."""
+        if not super().available:
+            return False
+        if (
+            self.coordinator.router_client is not None
+            and not self.coordinator.router_available
+        ):
+            data = self.coordinator.data or {}
+            csi_nodes = data.get("csi_nodes", [])
+            return any(
+                node.area_id == self._area_id and getattr(node, "is_available", True)
+                for node in csi_nodes
+            )
+        return True
+
+    @property
     def is_on(self) -> bool:
         """Return True if presence is detected in this area."""
         data = self.coordinator.data or {}
@@ -281,6 +298,7 @@ class PresenceBinarySensor(WiFiSenseBaseBinary):
             "devices_detail": devices_detail,
             "nearest_distance_m": min(distances) if distances else None,
             "active_aps": area_aps,
+            "router_available": self.coordinator.router_available,
         }
 
 
@@ -349,6 +367,21 @@ class CSIMotionBinarySensor(WiFiSenseBaseBinary):
         self._attr_name = f"CSI Motion {floor_name}"
 
     @property
+    def available(self) -> bool:
+        """Mark unavailable if floor has CSI nodes and all of them are offline."""
+        if not super().available:
+            return False
+        data = self.coordinator.data or {}
+        floor_nodes = [
+            n
+            for n in data.get("csi_nodes", [])
+            if (n.floor_id or "default") == self._floor_id
+        ]
+        if not floor_nodes:
+            return True
+        return any(getattr(n, "is_available", True) for n in floor_nodes)
+
+    @property
     def is_on(self) -> bool:
         """Return True if any CSI node on this floor detects motion."""
         data = self.coordinator.data or {}
@@ -397,6 +430,13 @@ class WiFiSenseRFMotionBinarySensor(WiFiSenseBaseBinary):
         self._area_name = area_name
         self._attr_name = f"{area_name} RF Motion"
         self._attr_suggested_area = area_name
+
+    @property
+    def available(self) -> bool:
+        """Mark unavailable when router telemetry cannot be polled."""
+        return super().available and (
+            self.coordinator.router_client is None or self.coordinator.router_available
+        )
 
     @property
     def is_on(self) -> bool:
@@ -470,6 +510,13 @@ class WiFiSenseUnidentifiedPresenceBinarySensor(WiFiSenseBaseBinary):
         self._area_name = area_name
         self._attr_name = f"{area_name} Unidentified Presence"
         self._attr_suggested_area = area_name
+
+    @property
+    def available(self) -> bool:
+        """Mark unavailable when router telemetry cannot be polled."""
+        return super().available and (
+            self.coordinator.router_client is None or self.coordinator.router_available
+        )
 
     @property
     def is_on(self) -> bool:

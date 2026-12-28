@@ -244,6 +244,133 @@ class WiFiSenseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_create_entry(title=title, data=self._data)
 
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Allow users to update router type, IP/host, or credentials without removing the entry."""
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        current_data = dict(entry.data)
+
+        discovered = discover_all_routers(self.hass)
+        if discovered:
+            detected_lines = [f"• {r.title} (`{r.host or 'auto'}`)" for r in discovered]
+            detected_info = (
+                "Detected router integrations in Home Assistant:\n"
+                + "\n".join(detected_lines)
+            )
+        else:
+            detected_info = "No companion router integrations auto-detected."
+
+        if user_input is not None:
+            router_type = user_input.get(
+                CONF_ROUTER_TYPE, current_data.get(CONF_ROUTER_TYPE, ROUTER_TYPE_NONE)
+            )
+            host = str(user_input.get(CONF_ROUTER_HOST, "") or "").strip()
+            username = str(
+                user_input.get(CONF_ROUTER_USERNAME, "admin") or "admin"
+            ).strip()
+            new_password = str(user_input.get(CONF_ROUTER_PASSWORD, "") or "")
+            effective_password = (
+                new_password
+                if new_password
+                else str(current_data.get(CONF_ROUTER_PASSWORD, "") or "")
+            )
+
+            updates: dict[str, Any] = {CONF_ROUTER_TYPE: router_type}
+            title = "WiFiSense Mapper"
+
+            if router_type == ROUTER_TYPE_DECO:
+                has_deco_companion = any(
+                    e.domain == "tplink_deco"
+                    for e in self.hass.config_entries.async_entries()
+                ) or ("tplink_deco" in self.hass.config.components)
+
+                if not has_deco_companion:
+                    if not host:
+                        errors[CONF_ROUTER_HOST] = "host_required"
+                    elif not effective_password:
+                        errors[CONF_ROUTER_PASSWORD] = "password_required"
+                    else:
+                        from .clients.deco import DecoClient
+
+                        test_client = DecoClient(
+                            host=host,
+                            username=username,
+                            password=effective_password,
+                            hass=None,
+                        )
+                        if not await test_client.async_connect():
+                            errors["base"] = "cannot_connect"
+                        else:
+                            await test_client.async_disconnect()
+
+                updates[CONF_ROUTER_HOST] = host
+                updates[CONF_ROUTER_USERNAME] = username
+                if new_password or CONF_ROUTER_PASSWORD in current_data:
+                    updates[CONF_ROUTER_PASSWORD] = effective_password
+                title = (
+                    f"WiFiSense Mapper (Deco @ {host})"
+                    if host
+                    else "WiFiSense Mapper (Deco)"
+                )
+            elif router_type == ROUTER_TYPE_UNIFI:
+                updates[CONF_ROUTER_HOST] = ""
+                updates[CONF_ROUTER_USERNAME] = ""
+                updates[CONF_ROUTER_PASSWORD] = ""
+                title = "WiFiSense Mapper (UniFi bridge)"
+            else:
+                updates[CONF_ROUTER_HOST] = ""
+                updates[CONF_ROUTER_USERNAME] = ""
+                updates[CONF_ROUTER_PASSWORD] = ""
+                title = "WiFiSense Mapper"
+
+            if not errors:
+                return self.async_update_reload_and_abort(
+                    entry,
+                    title=title,
+                    data_updates=updates,
+                    reason="reconfigure_successful",
+                )
+
+        suggested_host = str(current_data.get(CONF_ROUTER_HOST, "") or "")
+        if not suggested_host:
+            detected_deco = get_first_discovered_router_of_type(
+                self.hass, ROUTER_TYPE_DECO
+            )
+            if detected_deco and detected_deco.host:
+                suggested_host = detected_deco.host
+
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    CONF_ROUTER_TYPE,
+                    default=current_data.get(CONF_ROUTER_TYPE, ROUTER_TYPE_NONE),
+                ): vol.In(
+                    {
+                        ROUTER_TYPE_DECO: "TP-Link Deco",
+                        ROUTER_TYPE_UNIFI: "UniFi (bridge via HA integration)",
+                        ROUTER_TYPE_NONE: "None (CSI / vacuum only)",
+                    }
+                ),
+                vol.Optional(
+                    CONF_ROUTER_HOST,
+                    description={"suggested_value": suggested_host},
+                ): str,
+                vol.Optional(
+                    CONF_ROUTER_USERNAME,
+                    default=current_data.get(CONF_ROUTER_USERNAME, "admin") or "admin",
+                ): str,
+                vol.Optional(CONF_ROUTER_PASSWORD): str,
+            }
+        )
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={"detected_info": detected_info},
+        )
+
     @staticmethod
     @callback
     def async_get_options_flow(
@@ -814,6 +941,7 @@ class WiFiSenseOptionsFlow(config_entries.OptionsFlow):
                 step_id="init",
                 menu_options=[
                     "general",
+                    "deco_anchors",
                     "person_tracking",
                     "ap_mapping",
                     "vacuum_mapping",
@@ -842,13 +970,37 @@ class WiFiSenseOptionsFlow(config_entries.OptionsFlow):
         recent_logs = coordinator.get_recent_logs(max_lines=25) if coordinator else []
         log_text = "\n".join(recent_logs) if recent_logs else "No logs recorded yet."
 
-        router_connected = (
-            coordinator.router_client.is_connected
-            if coordinator and coordinator.router_client
-            else False
+        router_client = coordinator.router_client if coordinator else None
+        if router_client is None:
+            router_status = "ℹ️ None (CSI / vacuum-only mode)"
+        else:
+            mode = (
+                "HA Bridge"
+                if getattr(router_client, "is_bridge_mode", False)
+                else "Direct API"
+            )
+            host = (
+                getattr(router_client, "effective_host", "")
+                or self.config_entry.data.get(CONF_ROUTER_HOST, "")
+                or "unknown host"
+            )
+            if getattr(coordinator, "router_available", True):
+                router_status = f"✅ Connected ({mode}, host: {host})"
+            else:
+                last_err = (
+                    getattr(coordinator, "router_last_error", None) or "unreachable"
+                )
+                failures = getattr(coordinator, "router_consecutive_failures", 0)
+                router_status = (
+                    f"❌ Unreachable ({mode}, host: {host}) — {last_err} "
+                    f"({failures} failed poll(s))"
+                )
+
+        active_issues_set: set[str] = (
+            getattr(coordinator, "active_issues", set()) if coordinator else set()
         )
-        router_status = (
-            "✅ Connected" if router_connected else "⚠️ Disconnected / Not Polled"
+        active_issues_text = (
+            ", ".join(sorted(active_issues_set)) if active_issues_set else "✅ None"
         )
 
         coverage = coordinator.get_area_coverage_summary() if coordinator else {}
@@ -864,6 +1016,7 @@ class WiFiSenseOptionsFlow(config_entries.OptionsFlow):
             description_placeholders={
                 "pillow_status": pillow_status,
                 "router_status": router_status,
+                "active_issues": active_issues_text,
                 "coverage_info": cov_info,
                 "recent_logs": log_text,
             },

@@ -27,6 +27,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .clients.base import APStats, ClientInfo
@@ -43,7 +44,10 @@ from .const import (
     CONF_RF_SENSING_ENABLED,
     CONF_RF_SENSITIVITY,
     CONF_RF_WALL_BLEED_SUPPRESSION,
+    CONF_ROUTER_HOST,
+    CONF_ROUTER_TYPE,
     CONF_STATIONARY_DEVICES,
+    CONF_VACUUM_ENTITIES,
     DEFAULT_ADAPTIVE_POLLING,
     DEFAULT_ANOMALY_THRESHOLD,
     DEFAULT_FAST_EVENT_PUSH,
@@ -56,6 +60,13 @@ from .const import (
     DEFAULT_RF_SENSITIVITY,
     DEFAULT_RF_WALL_BLEED_SUPPRESSION,
     DOMAIN,
+    ISSUE_COMPANION_UNREACHABLE,
+    ISSUE_CSI_NODES_UNAVAILABLE,
+    ISSUE_NO_AREAS_CONFIGURED,
+    ISSUE_ROUTER_MISSING_CREDENTIALS,
+    ISSUE_ROUTER_UNREACHABLE,
+    ISSUE_UNASSIGNED_APS,
+    ISSUE_UNIFI_NOT_LOADED,
     LAYER_ANOMALY,
     LAYER_COVERAGE,
     LAYER_MOTION,
@@ -75,7 +86,13 @@ from .engine.rf_sensing import (
 )
 from .engine.vacuum_align import VacuumMapAligner
 from .engine.vacuum_map_parser import VacuumMapFeatures, parse_vacuum_map_image
-from .registry_helpers import get_all_floors, get_floor_for_area
+from .issues import (
+    ROUTER_ISSUE_KEYS,
+    async_clear_router_issues,
+    async_create_entry_issue,
+    async_delete_entry_issue,
+)
+from .registry_helpers import get_all_areas, get_all_floors, get_floor_for_area
 from .vacuum_helpers import (
     VacuumMapSource,
     async_fetch_map_image,
@@ -230,6 +247,18 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.rf_crosscheck_results: dict[str, RFCrossCheckResult] = {}
         self.rf_snapshot: RFSensingSnapshot = RFSensingSnapshot()
 
+        # Health, outage detection & transition logging state
+        self.router_available: bool = True
+        self.router_consecutive_failures: int = 0
+        self.router_last_error: str | None = None
+        self.active_issues: set[str] = set()
+        self._last_unassigned_aps: tuple[str, ...] = ()
+        self._last_unavailable_csi_nodes: tuple[str, ...] = ()
+        self._failed_vacuum_sources: set[str] = set()
+        self._failed_heatmap_layers: set[tuple[str, str]] = set()
+        self._warned_no_rssi: bool = False
+        self._fast_update_error_logged: bool = False
+
     def async_setup_event_listeners(self) -> None:
         """Register state change event listeners for tracked devices and CSI sensors for instant updates."""
         if not self.fast_event_push:
@@ -345,10 +374,15 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._update_person_localizations()
 
             # 4. Notify HA entities immediately without executor jobs or heatmap rendering
+            self._fast_update_error_logged = False
             self.async_set_updated_data(self._current_data())
             _LOGGER.debug("Fast-path localization update dispatched to HA entities.")
         except Exception as exc:  # noqa: BLE001
-            _LOGGER.debug("Fast-path update failed: %s", exc)
+            if not self._fast_update_error_logged:
+                self._fast_update_error_logged = True
+                _LOGGER.warning("Fast-path localization update failed: %s", exc)
+            else:
+                _LOGGER.debug("Fast-path update failed: %s", exc)
         finally:
             self._updating_fast = False
 
@@ -437,9 +471,26 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.csi_nodes = discover_csi_nodes(self.hass)
         _LOGGER.info("Found %d CSI node(s)", len(self.csi_nodes))
 
-        # Discover vacuum map sources
-        self.vacuum_sources = discover_vacuum_maps(self.hass)
+        # Discover vacuum map sources (include explicitly configured entities)
+        configured_vacs: list[str] = list(
+            self.entry.options.get(
+                CONF_VACUUM_ENTITIES,
+                self.entry.data.get(CONF_VACUUM_ENTITIES, []),
+            )
+            or []
+        )
+        self.vacuum_sources = discover_vacuum_maps(
+            self.hass, additional_entity_ids=configured_vacs or None
+        )
         _LOGGER.info("Found %d vacuum map source(s)", len(self.vacuum_sources))
+        for vac_eid in configured_vacs:
+            if self.hass.states.get(vac_eid) is None:
+                _LOGGER.warning(
+                    "Configured vacuum map entity '%s' was not found in Home Assistant. "
+                    "Update it in Settings → Devices & Services → WiFiSense Mapper → "
+                    "Configure → General & Sensing Settings.",
+                    vac_eid,
+                )
 
         # Configure micro zones
         micro_zones: list[dict[str, Any]] = self.entry.options.get(
@@ -451,19 +502,58 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         person_tags: dict[str, Any] = self.entry.options.get(
             CONF_PERSON_TAGS, self.entry.data.get(CONF_PERSON_TAGS, {})
         )
+        existing_person_ids: set[str] = set()
+        if hasattr(self.hass.states, "async_entity_ids"):
+            existing_person_ids = set(self.hass.states.async_entity_ids("person"))
         for mac, tag_data in person_tags.items():
+            person_entity_id: str | None = None
             if isinstance(tag_data, str):
+                person_entity_id = tag_data
                 self.localization_engine.configure_person(
                     mac=mac,
                     person_entity_id=tag_data,
                     person_name=tag_data.split(".")[-1].replace("_", " ").title(),
                 )
             elif isinstance(tag_data, dict):
+                person_entity_id = tag_data.get("person_entity_id")
                 self.localization_engine.configure_person(
                     mac=mac,
-                    person_entity_id=tag_data.get("person_entity_id"),
+                    person_entity_id=person_entity_id,
                     person_name=tag_data.get("person_name"),
                 )
+            if (
+                person_entity_id
+                and existing_person_ids
+                and self.hass.states.get(person_entity_id) is None
+            ):
+                _LOGGER.warning(
+                    "Person tag for MAC %s references missing entity '%s'. "
+                    "Update it in Settings → Devices & Services → WiFiSense Mapper → "
+                    "Configure → Person Tag Mapping & Wearables.",
+                    mac,
+                    person_entity_id,
+                )
+
+        # Check HA Areas registry
+        areas = get_all_areas(self.hass)
+        if not areas:
+            _LOGGER.warning(
+                "No Areas are configured in Home Assistant. Room presence, RF motion, "
+                "and area coverage entities cannot be created until you define Areas "
+                "in Settings → Areas, Labels & Zones and reload WiFiSense Mapper."
+            )
+            async_create_entry_issue(
+                self.hass,
+                self.entry.entry_id,
+                ISSUE_NO_AREAS_CONFIGURED,
+                severity=ir.IssueSeverity.WARNING,
+            )
+            self.active_issues.add(ISSUE_NO_AREAS_CONFIGURED)
+        else:
+            async_delete_entry_issue(
+                self.hass, self.entry.entry_id, ISSUE_NO_AREAS_CONFIGURED
+            )
+            self.active_issues.discard(ISSUE_NO_AREAS_CONFIGURED)
 
         # Initialize grids per floor
         floors = get_all_floors(self.hass)
@@ -501,14 +591,37 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # 1. Poll router
         if self.router_client:
+            poll_error: str | None = None
+            issue_type: str | None = None
             try:
                 clients = await self.router_client.async_get_clients()
-                self.router_clients = {c.mac: c for c in clients}
-                ap_list = await self.router_client.async_get_ap_stats()
-                self.ap_stats = {a.mac: a for a in ap_list}
-                self._apply_ap_mappings()
+                clients_connected = bool(
+                    getattr(self.router_client, "is_connected", True)
+                )
+                is_bridge = bool(getattr(self.router_client, "is_bridge_mode", False))
+                # Avoid a redundant reconnect attempt in the same cycle for direct
+                # clients that just failed; still read registry APs in bridge mode.
+                if clients_connected or is_bridge:
+                    ap_list = await self.router_client.async_get_ap_stats()
+                    if ap_list:
+                        self.ap_stats = {a.mac: a for a in ap_list}
+                if not bool(getattr(self.router_client, "is_connected", True)):
+                    poll_error = (
+                        getattr(self.router_client, "last_error", None)
+                        or "Router client disconnected or unreachable."
+                    )
+                    issue_type = getattr(
+                        self.router_client, "connection_issue_type", None
+                    )
+                else:
+                    self.router_clients = {c.mac: c for c in clients}
+                    self._handle_router_poll_success()
             except Exception as exc:  # noqa: BLE001
-                _LOGGER.warning("Router poll failed: %s", exc)
+                poll_error = str(exc) or exc.__class__.__name__
+                issue_type = getattr(self.router_client, "connection_issue_type", None)
+
+            if poll_error is not None:
+                self._handle_router_poll_failure(poll_error, issue_type)
 
         # Apply AP mappings regardless of router poll outcome so configured nodes exist
         self._apply_ap_mappings()
@@ -697,30 +810,262 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if ap.floor_id and not client.floor_id:
                     client.floor_id = ap.floor_id
 
+        # Check for APs lacking an HA Area assignment
+        unassigned = tuple(
+            sorted(ap.name or ap.mac for ap in self.ap_stats.values() if not ap.area_id)
+        )
+        if unassigned:
+            if unassigned != self._last_unassigned_aps:
+                self._last_unassigned_aps = unassigned
+                ap_list_str = ", ".join(unassigned)
+                _LOGGER.warning(
+                    "WiFiSense Mapper found %d AP/mesh node(s) without a Home Assistant "
+                    "Area assignment (%s). Assign them in Settings → Devices & Services → "
+                    "WiFiSense Mapper → Configure → Access Points & Deco Hub Placements "
+                    "so room presence and coverage work accurately.",
+                    len(unassigned),
+                    ap_list_str,
+                )
+                async_create_entry_issue(
+                    self.hass,
+                    self.entry.entry_id,
+                    ISSUE_UNASSIGNED_APS,
+                    severity=ir.IssueSeverity.WARNING,
+                    translation_placeholders={
+                        "count": str(len(unassigned)),
+                        "ap_list": ap_list_str,
+                    },
+                )
+                self.active_issues.add(ISSUE_UNASSIGNED_APS)
+        elif self._last_unassigned_aps:
+            self._last_unassigned_aps = ()
+            _LOGGER.info(
+                "All discovered AP/mesh nodes are now assigned to Home Assistant Areas."
+            )
+            async_delete_entry_issue(
+                self.hass, self.entry.entry_id, ISSUE_UNASSIGNED_APS
+            )
+            self.active_issues.discard(ISSUE_UNASSIGNED_APS)
+
+    def _router_host_display(self) -> str:
+        """Return a human-readable router host string for logs and repair issues."""
+        if self.router_client:
+            effective = getattr(self.router_client, "effective_host", "")
+            if isinstance(effective, str) and effective.strip():
+                return effective.strip()
+        data_host = self.entry.data.get(CONF_ROUTER_HOST, "")
+        if isinstance(data_host, str) and data_host.strip():
+            return data_host.strip()
+        return "unknown host"
+
+    def _handle_router_poll_failure(
+        self, error_msg: str, issue_type: str | None = None
+    ) -> None:
+        """Record router outage, log actionable transition messages, and raise Repair issue."""
+        self.router_consecutive_failures += 1
+        self.router_available = False
+        self.router_last_error = error_msg
+        self.router_clients = {}
+
+        host_display = self._router_host_display()
+        router_type = str(self.entry.data.get(CONF_ROUTER_TYPE, "router"))
+        companion = (
+            getattr(self.router_client, "companion_integration", None)
+            if self.router_client
+            else None
+        )
+        if not isinstance(companion, str):
+            companion = None
+
+        if self.router_consecutive_failures == 1:
+            if companion and issue_type == ISSUE_COMPANION_UNREACHABLE:
+                _LOGGER.error(
+                    "WiFiSense Mapper cannot receive router telemetry from companion "
+                    "integration '%s' (host: %s): %s. Presence, RSSI, RF motion, and "
+                    "tracker entities are now marked unavailable. Verify the router's "
+                    "current IP address, update '%s' and WiFiSense Mapper "
+                    "(Settings → Devices & Services → WiFiSense Mapper → ⋮ → Reconfigure), "
+                    "and set a static DHCP reservation to prevent future IP changes.",
+                    companion,
+                    host_display,
+                    error_msg,
+                    companion,
+                )
+            elif issue_type == ISSUE_ROUTER_MISSING_CREDENTIALS:
+                _LOGGER.error(
+                    "WiFiSense Mapper router configuration is missing credentials "
+                    "(type: %s): %s. Open Settings → Devices & Services → WiFiSense "
+                    "Mapper → ⋮ → Reconfigure to update host and password.",
+                    router_type,
+                    error_msg,
+                )
+            elif issue_type == ISSUE_UNIFI_NOT_LOADED:
+                _LOGGER.error(
+                    "WiFiSense Mapper requires the UniFi Network integration to be "
+                    "loaded in Home Assistant: %s",
+                    error_msg,
+                )
+            else:
+                _LOGGER.error(
+                    "WiFiSense Mapper cannot reach router (%s at %s): %s. Presence, "
+                    "RSSI, RF motion, and tracker entities are now marked unavailable. "
+                    "Check the router's IP address and credentials, update WiFiSense "
+                    "Mapper via Settings → Devices & Services → WiFiSense Mapper → "
+                    "⋮ → Reconfigure, and consider setting a static DHCP reservation.",
+                    router_type,
+                    host_display,
+                    error_msg,
+                )
+        elif self.router_consecutive_failures % 30 == 0:
+            _LOGGER.warning(
+                "Router at %s is still unreachable after %d consecutive failed polls: %s",
+                host_display,
+                self.router_consecutive_failures,
+                error_msg,
+            )
+        else:
+            _LOGGER.debug(
+                "Router poll still failing (attempt %d, host=%s): %s",
+                self.router_consecutive_failures,
+                host_display,
+                error_msg,
+            )
+
+        # Ensure only the single current router repair issue is active
+        effective_issue = issue_type or ISSUE_ROUTER_UNREACHABLE
+        for key in ROUTER_ISSUE_KEYS:
+            if key != effective_issue:
+                async_delete_entry_issue(self.hass, self.entry.entry_id, key)
+                self.active_issues.discard(key)
+
+        placeholders: dict[str, str] | None = None
+        if effective_issue == ISSUE_COMPANION_UNREACHABLE:
+            placeholders = {
+                "integration": companion or router_type,
+                "host": host_display,
+                "error": error_msg,
+            }
+        elif effective_issue == ISSUE_ROUTER_MISSING_CREDENTIALS:
+            placeholders = {"router_type": router_type}
+        elif effective_issue == ISSUE_UNIFI_NOT_LOADED:
+            placeholders = None
+        else:
+            effective_issue = ISSUE_ROUTER_UNREACHABLE
+            placeholders = {
+                "router_type": router_type,
+                "host": host_display,
+                "error": error_msg,
+            }
+
+        async_create_entry_issue(
+            self.hass,
+            self.entry.entry_id,
+            effective_issue,
+            severity=ir.IssueSeverity.ERROR,
+            translation_placeholders=placeholders,
+        )
+        self.active_issues.add(effective_issue)
+
+    def _handle_router_poll_success(self) -> None:
+        """Clear outage state, repair issues, and emit recovery log if needed."""
+        host_display = self._router_host_display()
+        if self.router_consecutive_failures > 0 or not self.router_available:
+            _LOGGER.info(
+                "Router connection restored (%s) after %d failed poll(s).",
+                host_display,
+                self.router_consecutive_failures,
+            )
+            async_clear_router_issues(self.hass, self.entry.entry_id)
+            for key in ROUTER_ISSUE_KEYS:
+                self.active_issues.discard(key)
+
+        self.router_consecutive_failures = 0
+        self.router_available = True
+        self.router_last_error = None
+
+        if self.router_clients:
+            has_rssi = any(c.rssi is not None for c in self.router_clients.values())
+            if not has_rssi and not self._warned_no_rssi:
+                self._warned_no_rssi = True
+                _LOGGER.info(
+                    "Connected router returned %d client(s) without RSSI signal strength "
+                    "values. AP average RSSI sensors and distance estimates will report "
+                    "unknown until RSSI data is available.",
+                    len(self.router_clients),
+                )
+            elif has_rssi:
+                self._warned_no_rssi = False
+
     # ─── CSI state reading ────────────────────────────────────────────────────
 
     def _update_csi_states(self) -> None:
-        """Read current CSI entity states from HA state machine."""
+        """Read current CSI entity states from HA state machine and clear stale values."""
         for node in self.csi_nodes:
+            any_available = False
+
             if node.motion_score_entity_id:
                 state = self.hass.states.get(node.motion_score_entity_id)
                 if state and state.state not in ("unknown", "unavailable"):
+                    any_available = True
                     try:
-                        node.motion_score_value = float(state.state)  # type: ignore[attr-defined]
+                        node.motion_score_value = float(state.state)
                     except ValueError:
-                        pass
+                        node.motion_score_value = None
+                        _LOGGER.warning(
+                            "CSI node '%s' entity '%s' reported non-numeric motion score '%s'.",
+                            node.name,
+                            node.motion_score_entity_id,
+                            state.state,
+                        )
+                else:
+                    node.motion_score_value = None
 
             motion_eid = node.motion_detected_entity_id or node.presence_entity_id
             if motion_eid:
                 state = self.hass.states.get(motion_eid)
                 if state and state.state not in ("unknown", "unavailable"):
-                    node.motion_detected_value = state.state.lower() in (  # type: ignore[attr-defined]
+                    any_available = True
+                    node.motion_detected_value = state.state.lower() in (
                         "on",
                         "home",
                         "detected",
                         "motion",
                         "true",
                     )
+                else:
+                    node.motion_detected_value = False
+
+            node.is_available = any_available
+
+        unavailable_nodes = tuple(
+            sorted(n.name or n.device_id for n in self.csi_nodes if not n.is_available)
+        )
+        if unavailable_nodes != self._last_unavailable_csi_nodes:
+            self._last_unavailable_csi_nodes = unavailable_nodes
+            if unavailable_nodes:
+                node_list_str = ", ".join(unavailable_nodes)
+                _LOGGER.warning(
+                    "CSI node(s) unavailable (%s). Stale motion states were cleared; "
+                    "check ESP32 power, WiFi, and ESPHome/MQTT status.",
+                    node_list_str,
+                )
+                async_create_entry_issue(
+                    self.hass,
+                    self.entry.entry_id,
+                    ISSUE_CSI_NODES_UNAVAILABLE,
+                    severity=ir.IssueSeverity.WARNING,
+                    translation_placeholders={
+                        "count": str(len(unavailable_nodes)),
+                        "node_list": node_list_str,
+                    },
+                )
+                self.active_issues.add(ISSUE_CSI_NODES_UNAVAILABLE)
+            else:
+                _LOGGER.info("All CSI node(s) are back online.")
+                async_delete_entry_issue(
+                    self.hass, self.entry.entry_id, ISSUE_CSI_NODES_UNAVAILABLE
+                )
+                self.active_issues.discard(ISSUE_CSI_NODES_UNAVAILABLE)
 
     # ─── Spatial grid feeding ─────────────────────────────────────────────────
 
@@ -757,7 +1102,25 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             try:
                 img_bytes = await async_fetch_map_image(self.hass, source.entity_id)
                 if not img_bytes:
+                    if source.entity_id not in self._failed_vacuum_sources:
+                        self._failed_vacuum_sources.add(source.entity_id)
+                        _LOGGER.warning(
+                            "Failed to fetch vacuum map image from '%s' (empty or unavailable). "
+                            "Verify the vacuum entity is online in Home Assistant.",
+                            source.entity_id,
+                        )
+                    else:
+                        _LOGGER.debug(
+                            "Vacuum map still unavailable for '%s'", source.entity_id
+                        )
                     continue
+
+                if source.entity_id in self._failed_vacuum_sources:
+                    self._failed_vacuum_sources.discard(source.entity_id)
+                    _LOGGER.info(
+                        "Vacuum map fetching recovered for '%s'.", source.entity_id
+                    )
+
                 source.last_map_bytes = img_bytes
 
                 floor_id = source.floor_id or next(iter(self.grids), "default")
@@ -793,11 +1156,20 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     len(features.furniture),
                 )
             except Exception as exc:  # noqa: BLE001
-                _LOGGER.debug(
-                    "Failed to fetch/parse vacuum map from %s: %s",
-                    source.entity_id,
-                    exc,
-                )
+                if source.entity_id not in self._failed_vacuum_sources:
+                    self._failed_vacuum_sources.add(source.entity_id)
+                    _LOGGER.warning(
+                        "Failed to fetch/parse vacuum map from '%s': %s. "
+                        "Verify the vacuum entity is available in Home Assistant.",
+                        source.entity_id,
+                        exc,
+                    )
+                else:
+                    _LOGGER.debug(
+                        "Failed to fetch/parse vacuum map from %s: %s",
+                        source.entity_id,
+                        exc,
+                    )
 
     # ─── Heatmap rendering ────────────────────────────────────────────────────
 
@@ -844,13 +1216,32 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             self._renderer.render_anomaly, grid, scores
                         )
                     layers[layer] = png
+                    layer_key = (floor_id, layer)
+                    if layer_key in self._failed_heatmap_layers:
+                        self._failed_heatmap_layers.discard(layer_key)
+                        _LOGGER.info(
+                            "Heatmap rendering recovered for floor='%s' layer='%s'.",
+                            floor_id,
+                            layer,
+                        )
                 except Exception as exc:  # noqa: BLE001
-                    _LOGGER.debug(
-                        "Heatmap render failed for floor=%s layer=%s: %s",
-                        floor_id,
-                        layer,
-                        exc,
-                    )
+                    layer_key = (floor_id, layer)
+                    if layer_key not in self._failed_heatmap_layers:
+                        self._failed_heatmap_layers.add(layer_key)
+                        _LOGGER.warning(
+                            "Heatmap render failed for floor='%s' layer='%s': %s. "
+                            "Check Pillow installation in Troubleshooting or HA logs.",
+                            floor_id,
+                            layer,
+                            exc,
+                        )
+                    else:
+                        _LOGGER.debug(
+                            "Heatmap render failed for floor=%s layer=%s: %s",
+                            floor_id,
+                            layer,
+                            exc,
+                        )
 
             self.heatmap_images[floor_id] = layers
 
@@ -1047,9 +1438,11 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.rf_snapshot = RFSensingSnapshot()
             return
 
-        # 1. Feed Deco backhaul links if router client supports it
-        if self.router_client and hasattr(
-            self.router_client, "async_get_backhaul_links"
+        # 1. Feed Deco backhaul links if router client is available and supports it
+        if (
+            self.router_client
+            and self.router_available
+            and hasattr(self.router_client, "async_get_backhaul_links")
         ):
             try:
                 cached_aps = list(self.ap_stats.values()) if self.ap_stats else None
@@ -1162,6 +1555,8 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "person_tracking": self.localization_engine.all_states(),
             "rf_sensing": self.rf_snapshot,
             "rf_crosscheck": self.rf_crosscheck_results,
+            "router_available": self.router_available,
+            "router_last_error": self.router_last_error,
         }
 
     # ─── Scanning control ─────────────────────────────────────────────────────
