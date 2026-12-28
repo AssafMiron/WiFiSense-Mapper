@@ -71,6 +71,7 @@ class PersonObservation:
     x_m: float
     y_m: float
     timestamp: float
+    tracker_key: str = ""
 
 
 class RFCrossCheckEngine:
@@ -114,6 +115,7 @@ class RFCrossCheckEngine:
             x_m=st.x_m,
             y_m=st.y_m,
             timestamp=ts,
+            tracker_key=getattr(tracker, "tracker_key", tracker.mac),
         )
         self._person_history.append(obs)
 
@@ -302,7 +304,14 @@ class RFCrossCheckEngine:
                 obs.distance_m is None
                 or obs.distance_m <= (self.proximity_threshold_m * 1.5)
             ):
-                return trackers.get(obs.mac)
+                return (
+                    trackers.get(obs.tracker_key)
+                    or trackers.get(obs.mac)
+                    or next(
+                        (t for t in trackers.values() if t.mac == obs.mac),
+                        None,
+                    )
+                )
         return None
 
     def _check_wall_bleed(

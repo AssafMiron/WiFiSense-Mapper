@@ -192,6 +192,7 @@ class PersonTrackingState:
     """Consolidated indoor tracking status for a person."""
 
     mac: str
+    tracker_key: str = ""
     person_entity_id: str | None = None
     person_name: str = "Unknown Person"
     floor_id: str = "default"
@@ -217,6 +218,12 @@ class PersonTrackingState:
     speed_mps: float = 0.0
     rf_corroborated: bool = False
     last_rf_corroboration_ts: float | None = None
+    known_macs: list[str] = field(default_factory=list)
+    is_randomized_mac: bool = False
+    mac_resolution_source: str = "manual_tag"
+    synced_device_trackers: list[str] = field(default_factory=list)
+    companion_app_linked: bool = False
+    companion_indicators: dict[str, Any] = field(default_factory=dict)
 
     @property
     def current_area_id(self) -> str | None:
@@ -255,6 +262,13 @@ class PersonTrackingState:
             "speed_mps": round(self.speed_mps, 2),
             "rf_corroborated": self.rf_corroborated,
             "last_rf_corroboration_ts": self.last_rf_corroboration_ts,
+            "tracker_key": self.tracker_key,
+            "known_macs": list(self.known_macs),
+            "is_randomized_mac": self.is_randomized_mac,
+            "mac_resolution_source": self.mac_resolution_source,
+            "synced_device_trackers": list(self.synced_device_trackers),
+            "companion_app_linked": self.companion_app_linked,
+            "companion_indicators": dict(self.companion_indicators),
         }
 
 
@@ -263,14 +277,33 @@ class PersonTracker:
 
     def __init__(
         self,
-        mac: str,
+        mac: str = "",
         person_entity_id: str | None = None,
         person_name: str | None = None,
+        tracker_key: str | None = None,
     ) -> None:
-        self.mac = mac.lower()
+        self.mac = mac.lower() if mac else ""
+        self.tracker_key = (tracker_key or self.mac or person_entity_id or "").lower()
         self.person_entity_id = person_entity_id
-        self.person_name = person_name or f"Person {mac[-5:]}"
+        fallback_label = (
+            f"Person {self.mac[-5:]}"
+            if self.mac
+            else (
+                person_entity_id.split(".")[-1].replace("_", " ").title()
+                if person_entity_id
+                else "Unknown Person"
+            )
+        )
+        self.person_name = person_name or fallback_label
         self.filter = KalmanFilter2D()
+
+        self.known_macs: set[str] = {self.mac} if self.mac else set()
+        self.manual_macs: set[str] = set()
+        self.synced_macs: list[str] = []
+        self.synced_device_trackers: list[str] = []
+        self.known_hostnames: set[str] = set()
+        self.mac_last_seen: dict[str, float] = {}
+        self.has_live_companion_wifi: bool = False
 
         self.current_floor: str = "default"
         self.current_area_id: str | None = None
@@ -282,9 +315,28 @@ class PersonTracker:
 
         self.latest_state = PersonTrackingState(
             mac=self.mac,
+            tracker_key=self.tracker_key,
             person_entity_id=self.person_entity_id,
             person_name=self.person_name,
+            known_macs=sorted(self.known_macs),
         )
+
+    def set_active_mac(
+        self,
+        mac: str | None,
+        *,
+        source: str,
+        is_randomized: bool = False,
+    ) -> None:
+        """Update the tracker's active resolved MAC address without recreating entities."""
+        norm = mac.lower() if mac else ""
+        self.mac = norm
+        self.latest_state.mac = norm
+        self.latest_state.mac_resolution_source = source
+        self.latest_state.is_randomized_mac = is_randomized
+        if norm:
+            self.known_macs.add(norm)
+        self.latest_state.known_macs = sorted(self.known_macs)
 
     @property
     def state(self) -> PersonTrackingState:
@@ -316,6 +368,10 @@ class PersonTracker:
         ap_distances: dict[str, float] | None = None,
         all_ap_positions: dict[str, tuple[float, float]] | None = None,
         vacuum_features: Any | None = None,
+        companion_is_home: bool | None = None,
+        companion_on_home_wifi: bool = False,
+        companion_activity: str | None = None,
+        companion_is_charging: bool | None = None,
         now_ts: float | None = None,
     ) -> PersonTrackingState:
         """Update tracker with fresh telemetry."""
@@ -335,11 +391,27 @@ class PersonTracker:
                 self.latest_state.floor_id = floor_id
                 self.latest_state.floor_name = floor_name
 
-            age = now - self.latest_state.last_seen_ts
-            if age > STANDBY_MAX_AGE_S:
+            # Companion App says away and not on home Wi-Fi -> immediate Away
+            if companion_is_home is False and not companion_on_home_wifi:
                 self.latest_state.activity = STATE_AWAY
                 self.latest_state.confidence = 0.0
                 self.latest_state.distance_m = None
+                return self.latest_state
+
+            age = now - self.latest_state.last_seen_ts
+            if age > STANDBY_MAX_AGE_S:
+                # Prevent false Away during deep sleep if Companion App confirms home/Wi-Fi/charging
+                if (
+                    companion_on_home_wifi
+                    or companion_is_home is True
+                    or companion_is_charging is True
+                ):
+                    self.latest_state.activity = STATE_STATIONARY
+                    self.latest_state.confidence = 0.25
+                else:
+                    self.latest_state.activity = STATE_AWAY
+                    self.latest_state.confidence = 0.0
+                    self.latest_state.distance_m = None
             else:
                 # Decaying confidence, hold last location
                 decay_factor = max(
@@ -628,6 +700,20 @@ class PersonTracker:
         else:
             self.latest_state.activity = STATE_STATIONARY
 
+        # Companion App activity & charging corroboration
+        if (
+            companion_activity == "walking"
+            and self.latest_state.activity == STATE_STATIONARY
+        ):
+            self.latest_state.activity = STATE_WALKING
+        elif (
+            companion_is_charging is True
+            and companion_activity in (None, "stationary")
+            and self.latest_state.activity == STATE_WALKING
+            and csi_motion_score <= CSI_MOTION_MOVEMENT_THRESHOLD
+        ):
+            self.latest_state.activity = STATE_STATIONARY
+
         self.latest_state.confidence = 1.0 if ap_pos_m is not None else 0.8
         return self.latest_state
 
@@ -665,34 +751,73 @@ class PersonLocalizationEngine:
 
     def configure_person(
         self,
-        mac: str,
+        mac: str = "",
         person_entity_id: str | None = None,
         person_name: str | None = None,
+        tracker_key: str | None = None,
     ) -> PersonTracker:
-        """Register or update a person tracker for a given MAC."""
-        mac_lower = mac.lower()
-        if mac_lower not in self.trackers:
-            self.trackers[mac_lower] = PersonTracker(
+        """Register or update a person tracker keyed by tracker_key, MAC, or person_entity_id."""
+        mac_lower = mac.lower() if mac else ""
+        key = (tracker_key or mac_lower or person_entity_id or "").lower()
+        if key not in self.trackers:
+            self.trackers[key] = PersonTracker(
                 mac=mac_lower,
                 person_entity_id=person_entity_id,
                 person_name=person_name,
+                tracker_key=key,
             )
         else:
-            tracker = self.trackers[mac_lower]
+            tracker = self.trackers[key]
             if person_entity_id:
                 tracker.person_entity_id = person_entity_id
+                tracker.latest_state.person_entity_id = person_entity_id
             if person_name:
                 tracker.person_name = person_name
-        return self.trackers[mac_lower]
+                tracker.latest_state.person_name = person_name
+            if mac_lower:
+                tracker.known_macs.add(mac_lower)
+                tracker.latest_state.known_macs = sorted(tracker.known_macs)
+                if not tracker.mac:
+                    tracker.mac = mac_lower
+                    tracker.latest_state.mac = mac_lower
+        return self.trackers[key]
 
     def set_micro_zones(self, zones: list[dict[str, Any]]) -> None:
         """Load micro-zones from configuration."""
         self.micro_zones = [MicroZone.from_dict(z) for z in zones]
 
-    def get_tracker(self, mac: str) -> PersonTracker | None:
-        """Get tracker for a MAC."""
-        return self.trackers.get(mac.lower())
+    def get_tracker(self, key_or_mac: str) -> PersonTracker | None:
+        """Get tracker by tracker_key, active MAC, or any known MAC."""
+        lookup = key_or_mac.lower()
+        if lookup in self.trackers:
+            return self.trackers[lookup]
+        for tracker in self.trackers.values():
+            if tracker.mac == lookup or lookup in tracker.known_macs:
+                return tracker
+        return None
+
+    def get_tracker_by_person(self, person_entity_id: str) -> PersonTracker | None:
+        """Return the tracker associated with a Home Assistant person.* entity."""
+        target = person_entity_id.lower()
+        for tracker in self.trackers.values():
+            if (
+                tracker.person_entity_id
+                and tracker.person_entity_id.lower() == target
+            ):
+                return tracker
+        return None
+
+    def all_known_macs(self) -> set[str]:
+        """Return all MAC addresses known across every registered person tracker."""
+        macs: set[str] = set()
+        for tracker in self.trackers.values():
+            for candidate in tracker.known_macs:
+                if candidate and ":" in candidate:
+                    macs.add(candidate.lower())
+            if tracker.mac and ":" in tracker.mac:
+                macs.add(tracker.mac.lower())
+        return macs
 
     def all_states(self) -> dict[str, PersonTrackingState]:
-        """Return dict of mac -> PersonTrackingState."""
-        return {mac: tracker.latest_state for mac, tracker in self.trackers.items()}
+        """Return dict of tracker_key -> PersonTrackingState."""
+        return {key: tracker.latest_state for key, tracker in self.trackers.items()}

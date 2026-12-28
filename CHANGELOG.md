@@ -10,6 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.3.1] - 2026-12-27
 
 ### Added
+- **Randomized (Private) Wi-Fi MAC Support, HA Person Auto-Sync & Companion App Fusion (Fixes #18)**:
+  - Added `RouterClient.is_randomized_mac()` detecting IEEE 802 locally administered unicast addresses (second hex digit `2`, `6`, `a`, or `e`).
+  - Added `person_sync.py` to automatically discover and sync all Home Assistant `person.*` entities that have a Wi-Fi/router or `mobile_app` Companion App tracker (`auto_sync_ha_persons`, default `true`, with `excluded_persons` opt-out).
+  - Added loop-safe `person.*` membership change listener reacting **only** when non-WiFiSense `device_trackers` membership changes, so phone replacements update the active MAC, fast-path listeners, and RF exclusions live without circular feedback loops.
+  - Added lossless person-first identity migration (`person.<slug>` entity `unique_id`s and device registry identifiers) preserving existing entity IDs and recorder history across device swaps.
+  - Added HA Companion App (`mobile_app`) indicator discovery by `device_id` and locale-independent `unique_id` suffix matching (`wifi_ip`, `wifi_bssid`, `wifi_ssid`, `wifi_rssi`, `wifi_frequency`, `detected_activity`, `is_charging`, `interactive`) for automatic IP→MAC recovery, learned `bssid -> ap_mac` mapping + direct AP/RSSI fallback, standby vs. immediate `Away` disambiguation, and activity/charging corroboration.
+  - Added opt-in hostname fallback (`allow_hostname_fallback`, default `false`) for newly rotated randomized MACs and excluded randomized MACs from automatic stationary IoT RF sensing classification.
+  - Added `stale_person_mac` HA Repair warning (`stale_mac_threshold_hours`, default `24h`), randomized MAC warnings and live sync summary in the Person Tracking Options Flow, `person_sync_summary` in Diagnostics, enriched person entity attributes, and iOS/Android troubleshooting guidance.
 - **Home Assistant Repair Issues & Actionable Error Reporting (Fixes #16)**:
   - Added centralized `issues.py` helper managing entry-scoped HA Repair issues (`Settings → System → Repairs`) that automatically create on failure and clear on recovery (and on entry removal).
   - Surfaces clear, actionable alerts and logs for: unreachable direct router (`router_unreachable`), unreachable companion integration such as `tplink_deco` or `unifi` (`companion_integration_unreachable`), missing router credentials (`router_missing_credentials`), unloaded UniFi integration (`unifi_integration_not_loaded`), unassigned AP/mesh nodes (`unassigned_aps`), offline CSI nodes (`csi_nodes_unavailable`), and missing HA Areas (`no_areas_configured`).

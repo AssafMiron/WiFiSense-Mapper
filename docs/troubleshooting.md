@@ -49,6 +49,7 @@ WiFiSense Mapper automatically creates and clears alerts in **Settings → Syste
 | **AP/mesh node(s) not assigned to a room** | Warning | One or more APs have no HA Area. Assign them in **Configure → Access Points & Deco Hub Placements**. |
 | **CSI sensing node(s) unavailable** | Warning | One or more ESP32 CSI nodes are offline. Stale motion states were cleared; check ESP32 power/WiFi. |
 | **No Home Assistant Areas configured** | Warning | Create Areas in **Settings → Areas, Labels & Zones** and reload WiFiSense Mapper. |
+| **Stale person MAC mapping(s) detected** | Warning | A manually tagged MAC in `person_tags` has not been seen while the linked `person.*` is home or tracked on another MAC/device. Update or remove the old tag in **Configure → Person Tag Mapping & Wearables**. |
 
 ---
 
@@ -130,7 +131,21 @@ WiFiSense Mapper automatically creates and clears alerts in **Settings → Syste
 
 ---
 
-### 6. Vacuum Map Calibration Error: "Singular Matrix / Collinear Points"
+### 7. Randomized (Private) Wi-Fi MAC Addresses & Phone Replacements
+* **Symptom**: A tracked person stays `Away` (`0.00, 0.00`, `Distance: unknown`) after replacing a phone, reconnecting to Wi-Fi, or rotating a private MAC address.
+* **Why it happens**: Modern iOS and Android devices generate locally administered (randomized) Wi-Fi MAC addresses (second hex digit is `2`, `6`, `A`, or `E`, e.g., `8e:xx:xx:xx:xx:xx`). Static MAC tags become stale when the device rotates its address or is replaced.
+* **How WiFiSense handles it automatically**:
+  * **HA Person Auto-Sync** (`auto_sync_ha_persons`, enabled by default) watches Home Assistant `person.*` entities and automatically adopts new router `device_tracker.*` MACs whenever you update a person's trackers in HA — without losing entity history.
+  * **HA Companion App Fusion** (`use_companion_app_sensors`, enabled by default) reads `mobile_app` Wi-Fi IP, BSSID, SSID, RSSI, activity, and charging sensors to recover rotated randomized MACs, provide direct AP/RSSI fallback, and prevent false `Away` states during deep sleep.
+  * **Opt-in Hostname Fallback** (`allow_hostname_fallback`) can optionally re-bind a newly seen randomized MAC when it shares the same known device hostname.
+* **Recommended: Disable per-SSID MAC randomization on your home network**:
+  * **iOS / iPadOS**: **Settings → Wi-Fi → (i) next to your home SSID → Private Wi-Fi Address → Off** (or **Fixed** on iOS 18+).
+  * **Android / Samsung Galaxy**: **Settings → Connections → Wi-Fi → gear icon next to your home SSID → View more → MAC address type → Phone MAC**.
+  * **Pixel / Stock Android**: **Settings → Network & internet → Internet → gear icon next to your home SSID → Privacy → Use device MAC**.
+
+---
+
+### 8. Vacuum Map Calibration Error: "Singular Matrix / Collinear Points"
 * **Symptom**: Calling `calibrate_vacuum_map` logs an error about collinear points.
 * **Fix**: Provide at least 3 points that form a **triangle** across the floorplan. Do NOT place all 3 calibration points along the same straight wall or hallway line.
 

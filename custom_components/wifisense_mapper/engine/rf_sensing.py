@@ -136,11 +136,15 @@ class StationaryDeviceClassifier:
 
     def is_stationary(self, mac: str, now: float | None = None) -> bool:
         """Return True if the client is classified as a stationary anchor."""
+        from ..clients.base import RouterClient
+
         norm_mac = mac.lower().strip()
         if norm_mac in self._excluded_macs:
             return False
         if norm_mac in self._forced_stationary:
             return True
+        if RouterClient.is_randomized_mac(norm_mac):
+            return False
 
         if norm_mac not in self._first_seen:
             return False

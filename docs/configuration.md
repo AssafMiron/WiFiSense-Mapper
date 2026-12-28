@@ -99,15 +99,23 @@ Configure physical router positions to anchor signal models and 2D floorplan hea
 
 ---
 
-### 3. Person Tracking & Wearables (`person_tags`)
-Map individual WiFi client devices (smartphones, smartwatches, tablets, BLE tags) to Home Assistant `person.*` entities:
-* Select any detected WiFi client from the populated device list (with hostnames, MAC addresses, and vendors).
-* Assign the client to a Home Assistant Person (e.g., `John (person.john)`).
-* Creates unified tracking entities under that Person:
+### 3. Person Tracking & Wearables (`person_tags` & HA Person Sync)
+WiFiSense automatically syncs Home Assistant `person.*` entities that have a Wi-Fi/router or Companion App (`mobile_app`) tracker attached, and also supports manual MAC mappings for wearables or standalone tags:
+
+| Setting | Parameter | Default | Description |
+|---|---|---|---|
+| **Auto-sync HA Persons** | `auto_sync_ha_persons` | `true` | Automatically discover and track all HA `person.*` entities with Wi-Fi or Companion App trackers, picking up phone swaps live without losing entity history. |
+| **Use Companion App Sensors** | `use_companion_app_sensors` | `true` | Read `mobile_app` Wi-Fi IP, BSSID, SSID, RSSI, frequency, activity, and charging sensors to recover rotated randomized MACs, provide AP/RSSI fallback, and prevent false `Away` states. |
+| **Allow Hostname Fallback** | `allow_hostname_fallback` | `false` | Opt-in fallback matching a newly rotated randomized MAC to a person when it reports the same known hostname. |
+| **Stale MAC Threshold** | `stale_mac_threshold_hours` | `24h` | Hours before an unseen manual `person_tags` MAC triggers a `stale_person_mac` Repair warning while the linked person is home. |
+| **Excluded Persons** | `excluded_persons` | `[]` | Select HA `person.*` entities to exclude from automatic syncing. |
+
+* Manual client → person mappings remain available below these settings and display a `⚠️ [Randomized MAC]` warning badge for locally administered MAC addresses.
+* Creates unified tracking entities under each Person:
   * `sensor.{person}_location` (Room location, "Away", or transition direction)
   * `sensor.{person}_activity` (`Stationary / Sitting`, `Walking / Moving`, `Room Transitioning`, `Away`)
-  * `sensor.{person}_confidence` (Localization confidence score %)
-  * `sensor.{person}_dwell_time` (Seconds elapsed in the current room)
+  * `sensor.{person}_coordinates` (Metric & percentage coordinates for floorplan overlays)
+  * `sensor.{person}_distance` (Estimated distance in meters to the connected AP)
   * `device_tracker.{person}_wifi` (Device tracker attached to the person)
 
 ---

@@ -70,6 +70,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Run initial discovery (CSI nodes, vacuum sources, floor/area grids)
     await coordinator.async_initialize()
 
+    # Migrate legacy MAC-keyed person entities/devices to stable person.* keys
+    _async_migrate_person_registry_entries(hass, entry, coordinator)
+
     # First data fetch
     await coordinator.async_config_entry_first_refresh()
 
@@ -146,6 +149,72 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Remove persisted repair issues when a config entry is deleted."""
     async_clear_all_entry_issues(hass, entry.entry_id)
+
+
+def _async_migrate_person_registry_entries(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    coordinator: WiFiSenseCoordinator,
+) -> None:
+    """Losslessly migrate legacy MAC-keyed person entity/device IDs to person.* keys."""
+    from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import entity_registry as er
+
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+    prefixes = (
+        "person_location",
+        "person_activity",
+        "person_coordinates",
+        "person_distance",
+        "tracker",
+    )
+
+    for tracker_key, tracker in coordinator.localization_engine.trackers.items():
+        if not tracker_key.startswith("person.") or not tracker.manual_macs:
+            continue
+
+        for old_mac in sorted(tracker.manual_macs):
+            norm_old = old_mac.lower().replace("-", ":").replace(".", ":")
+            if not norm_old or norm_old == tracker_key:
+                continue
+
+            # Migrate entity unique IDs (preserving existing entity_id & history)
+            for prefix in prefixes:
+                old_uid = f"{entry.entry_id}_{prefix}_{norm_old}"
+                new_uid = f"{entry.entry_id}_{prefix}_{tracker_key}"
+                domain = "device_tracker" if prefix == "tracker" else "sensor"
+                old_eid = ent_reg.async_get_entity_id(domain, DOMAIN, old_uid)
+                new_eid = ent_reg.async_get_entity_id(domain, DOMAIN, new_uid)
+                if old_eid and not new_eid:
+                    ent_reg.async_update_entity(old_eid, new_unique_id=new_uid)
+                    _LOGGER.info(
+                        "Migrated person entity '%s' unique_id from %s to %s",
+                        old_eid,
+                        old_uid,
+                        new_uid,
+                    )
+
+            # Migrate device registry identifier (use non-deprecated lookup when available)
+            old_ident = (DOMAIN, f"{entry.entry_id}_person_{norm_old}")
+            new_ident = (DOMAIN, f"{entry.entry_id}_person_{tracker_key}")
+            if hasattr(dev_reg, "async_get_device_by_identifier"):
+                old_dev = dev_reg.async_get_device_by_identifier(
+                    old_ident, entry.entry_id
+                )
+                new_dev = dev_reg.async_get_device_by_identifier(
+                    new_ident, entry.entry_id
+                )
+            else:
+                old_dev = dev_reg.async_get_device(identifiers={old_ident})
+                new_dev = dev_reg.async_get_device(identifiers={new_ident})
+            if old_dev and not new_dev:
+                dev_reg.async_update_device(old_dev.id, new_identifiers={new_ident})
+                _LOGGER.info(
+                    "Migrated person device '%s' identifier to %s",
+                    old_dev.name or old_ident[1],
+                    new_ident[1],
+                )
 
 
 # ─── Router client factory ────────────────────────────────────────────────────

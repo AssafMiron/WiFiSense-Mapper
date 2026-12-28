@@ -40,6 +40,11 @@ CONF_PERSON_TAGS: Final = (
 CONF_MICRO_ZONES: Final = (
     "micro_zones"  # list[dict[name, area_id, floor_id, x_m, y_m, radius_m]]
 )
+CONF_AUTO_SYNC_HA_PERSONS: Final = "auto_sync_ha_persons"
+CONF_USE_COMPANION_APP: Final = "use_companion_app_sensors"
+CONF_ALLOW_HOSTNAME_FALLBACK: Final = "allow_hostname_fallback"
+CONF_STALE_MAC_THRESHOLD_HOURS: Final = "stale_mac_threshold_hours"
+CONF_EXCLUDED_PERSONS: Final = "excluded_persons"
 
 # Options
 CONF_POLL_INTERVAL: Final = "poll_interval"
@@ -84,6 +89,10 @@ DEFAULT_ADAPTIVE_POLLING: Final = True
 DEFAULT_RF_PROXIMITY_THRESHOLD_M: Final = 3.5  # meters
 DEFAULT_RF_COINCIDENCE_WINDOW_S: Final = 15.0  # seconds
 DEFAULT_RF_WALL_BLEED_SUPPRESSION: Final = True
+DEFAULT_AUTO_SYNC_HA_PERSONS: Final = True
+DEFAULT_USE_COMPANION_APP: Final = True
+DEFAULT_ALLOW_HOSTNAME_FALLBACK: Final = False
+DEFAULT_STALE_MAC_THRESHOLD_HOURS: Final = 24
 
 # ─── Router types ─────────────────────────────────────────────────────────────
 
@@ -178,6 +187,7 @@ ISSUE_UNIFI_NOT_LOADED: Final = "unifi_integration_not_loaded"
 ISSUE_UNASSIGNED_APS: Final = "unassigned_aps"
 ISSUE_CSI_NODES_UNAVAILABLE: Final = "csi_nodes_unavailable"
 ISSUE_NO_AREAS_CONFIGURED: Final = "no_areas_configured"
+ISSUE_STALE_PERSON_MAC: Final = "stale_person_mac"
 
 # ─── Entity/device naming ─────────────────────────────────────────────────────
 
