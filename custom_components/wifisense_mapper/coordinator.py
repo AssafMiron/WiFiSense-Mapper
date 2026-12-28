@@ -420,12 +420,15 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         source="ha_person_sync",
                         is_randomized=RouterClient.is_randomized_mac(first_mac),
                     )
-                elif tracker.mac and tracker.latest_state.mac_resolution_source == "manual_tag":
-                    if tracker.mac in profile.synced_macs:
-                        tracker.latest_state.mac_resolution_source = "ha_person_sync"
-                        tracker.latest_state.is_randomized_mac = (
-                            RouterClient.is_randomized_mac(tracker.mac)
-                        )
+                elif (
+                    tracker.mac
+                    and tracker.latest_state.mac_resolution_source == "manual_tag"
+                    and tracker.mac in profile.synced_macs
+                ):
+                    tracker.latest_state.mac_resolution_source = "ha_person_sync"
+                    tracker.latest_state.is_randomized_mac = (
+                        RouterClient.is_randomized_mac(tracker.mac)
+                    )
         else:
             self._person_sync_profiles = {}
 

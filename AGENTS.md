@@ -59,6 +59,7 @@ Every stage output and agent transition must include:
 - [ ] Acceptance criteria satisfied and verified.
 - [ ] Async safety & non-blocking execution verified (no blocking calls in event loop).
 - [ ] Unit & integration tests passing via `pytest-homeassistant-custom-component`.
+- [ ] Linting passes with zero errors (`ruff check custom_components/wifisense_mapper tests/`).
 - [ ] Translation strings (`strings.json`, `en.json`) and config flows updated.
 - [ ] Diagnostics & logging (`_LOGGER.debug`) added for troubleshooting.
 - [ ] Documentation updated (`README.md`, integration docs, docstrings).
@@ -254,3 +255,18 @@ WiFiSense-Mapper/
   - `_LOGGER.warning`: Recoverable communication drops, roaming events.
   - `_LOGGER.error`: Unhandled hardware exceptions, corrupted storage states.
 - **Storage**: Use `homeassistant.helpers.storage.Store` with structured versions for persisting learned baselines and map configurations.
+
+### Pre-Commit Verification (Mandatory)
+
+Before **every commit**, after verifying that all tests run and pass successfully, you **must** run the linter (`ruff`) and resolve all issues before committing:
+
+1. Verify all tests pass:
+   ```bash
+   pytest tests/
+   ```
+2. Run `ruff` lint check (matching `.github/workflows/validate.yml`):
+   ```bash
+   ruff check custom_components/wifisense_mapper tests/
+   ```
+
+Do not create a commit until both `pytest` and `ruff check` complete with zero errors.
