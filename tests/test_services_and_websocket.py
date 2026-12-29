@@ -364,9 +364,14 @@ async def test_websocket_commands_and_floor_subscription(
     floor_id = next(iter(coord.grids.keys()))
     client = await hass_ws_client(hass)
 
-    # get_floor_snapshot (valid)
+    # get_floor_snapshot (valid, with explicit entry_id)
     await client.send_json(
-        {"id": 1, "type": f"{DOMAIN}/get_floor_snapshot", "floor_id": floor_id}
+        {
+            "id": 1,
+            "type": f"{DOMAIN}/get_floor_snapshot",
+            "floor_id": floor_id,
+            "entry_id": entry.entry_id,
+        }
     )
     msg = await client.receive_json()
     assert msg["success"] is True
@@ -422,10 +427,27 @@ async def test_websocket_commands_and_floor_subscription(
     assert push_evt["id"] == 6
     assert push_evt["event"]["persons"][0]["area_name"] == "Kitchen"
 
+    # Floor removed while subscribed -> update is skipped cleanly without error
+    saved_grid = coord.grids.pop(floor_id)
+    coord.async_set_updated_data(coord._current_data())
+    coord.grids[floor_id] = saved_grid
+
     # Unsubscribe cleanly
     await client.send_json({"id": 7, "type": "unsubscribe_events", "subscription": 6})
     unsub_res = await client.receive_json()
     assert unsub_res["success"] is True
+
+    # subscribe_floor with missing floor_id returns not_found
+    await client.send_json(
+        {
+            "id": 8,
+            "type": f"{DOMAIN}/subscribe_floor",
+            "floor_id": "missing_floor",
+        }
+    )
+    missing_sub_res = await client.receive_json()
+    assert missing_sub_res["success"] is False
+    assert missing_sub_res["error"]["code"] == "not_found"
 
     # Unknown entry_id returns not_found across all WS commands
     for req_id, cmd in enumerate(
@@ -436,20 +458,26 @@ async def test_websocket_commands_and_floor_subscription(
             f"{DOMAIN}/get_coverage_report",
             f"{DOMAIN}/get_rf_sensing_status",
         ),
-        start=8,
+        start=9,
     ):
         await client.send_json({"id": req_id, "type": cmd, "entry_id": "bad_entry"})
         bad_res = await client.receive_json()
         assert bad_res["success"] is False
         assert bad_res["error"]["code"] == "not_found"
 
-    await client.close()
-    await hass.async_block_till_done()
-
     with patch.object(
         hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)
     ):
         assert await hass.config_entries.async_unload(entry.entry_id) is True
+
+    # After all entries are unloaded, commands return not_found cleanly
+    await client.send_json({"id": 20, "type": f"{DOMAIN}/get_coverage_report"})
+    unloaded_res = await client.receive_json()
+    assert unloaded_res["success"] is False
+    assert unloaded_res["error"]["code"] == "not_found"
+
+    await client.close()
+    await hass.async_block_till_done()
 
 
 def test_services_yaml_documents_all_services() -> None:

@@ -39,7 +39,11 @@ from custom_components.wifisense_mapper.engine.rf_sensing import RFSensingSnapsh
 from custom_components.wifisense_mapper.llm import (
     _LLM_UNSUB_KEY,
     LLM_API_ID,
+    GetCoverageReportTool,
+    GetFloorSnapshotTool,
     async_get_tools,
+    async_register_llm_api,
+    async_unregister_llm_api,
 )
 
 
@@ -285,9 +289,12 @@ async def test_llm_api_registration_and_tool_calls(hass: HomeAssistant) -> None:
         assert people_filtered["count"] == 1
         assert people_filtered["persons"][0]["person_name"] == "Alice"
 
-        # get_coverage_report
+        # get_coverage_report (default + explicit valid entry_id)
         cov = await api_instance.async_call_tool(
-            llm.ToolInput(tool_name=SERVICE_GET_COVERAGE_REPORT, tool_args={})
+            llm.ToolInput(
+                tool_name=SERVICE_GET_COVERAGE_REPORT,
+                tool_args={"entry_id": entry.entry_id},
+            )
         )
         assert json.dumps(cov)
         assert cov["total_areas"] == 2
@@ -439,3 +446,71 @@ async def test_llm_api_lifecycle_reload_and_multi_entry(hass: HomeAssistant) -> 
     ):
         assert await hass.config_entries.async_unload(entry1.entry_id) is True
     assert not any(api.id == LLM_API_ID for api in llm.async_get_apis(hass))
+
+
+@pytest.mark.asyncio
+async def test_llm_edge_cases_and_fallback_paths(hass: HomeAssistant) -> None:
+    """Cover unloaded/malformed hass.data, HA < 2026 imports, and None unsub."""
+    ctx = _make_llm_context()
+
+    # No integration entries loaded
+    floor_tool = GetFloorSnapshotTool()
+    res_unloaded = await floor_tool.async_call(
+        hass, llm.ToolInput(tool_name=floor_tool.name, tool_args={}), ctx
+    )
+    assert res_unloaded == {"error": "WiFiSense Mapper integration is not loaded."}
+
+    # Malformed entry dict missing coordinator
+    hass.data[DOMAIN] = {"broken": {}}
+    cov_tool = GetCoverageReportTool()
+    res_broken = await cov_tool.async_call(
+        hass, llm.ToolInput(tool_name=cov_tool.name, tool_args={}), ctx
+    )
+    assert res_broken == {"error": "WiFiSense Mapper coordinator is unavailable."}
+
+    # HA < 2026 where homeassistant.components.llm is unavailable
+    with patch.dict(sys.modules, {"homeassistant.components.llm": None}):
+        assert async_get_tools(hass, ctx, llm.LLM_API_ASSIST) is None
+
+    # HA 2024.12 behavior where llm.async_register_api returns None
+    hass.data.pop(DOMAIN, None)
+    hass.data.pop(_LLM_UNSUB_KEY, None)
+    with (
+        patch.object(llm, "async_get_apis", return_value=[]),
+        patch.object(llm, "async_register_api", return_value=None) as reg_mock,
+    ):
+        async_register_llm_api(hass)
+        reg_mock.assert_called_once()
+    assert _LLM_UNSUB_KEY not in hass.data
+    async_unregister_llm_api(hass)  # safe no-op
+
+    # Setup & unload gracefully skip LLM API when .llm raises ImportError
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="llm_import_err_001",
+        data={CONF_ROUTER_TYPE: ROUTER_TYPE_NONE},
+        options={},
+    )
+    entry.add_to_hass(hass)
+    with (
+        patch.dict(sys.modules, {"custom_components.wifisense_mapper.llm": None}),
+        patch.object(
+            hass.config_entries,
+            "async_forward_entry_setups",
+            AsyncMock(return_value=True),
+        ),
+        patch(
+            "custom_components.wifisense_mapper.coordinator.WiFiSenseCoordinator._async_update_data",
+            AsyncMock(
+                return_value={"router_clients": {}, "ap_stats": {}, "scanning": True}
+            ),
+        ),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id) is True
+        await hass.async_block_till_done()
+        with patch.object(
+            hass.config_entries,
+            "async_unload_platforms",
+            AsyncMock(return_value=True),
+        ):
+            assert await hass.config_entries.async_unload(entry.entry_id) is True
