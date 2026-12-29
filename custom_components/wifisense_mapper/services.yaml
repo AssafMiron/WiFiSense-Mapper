@@ -104,6 +104,27 @@ export_map:
             - variance
             - motion
             - anomaly
+    save_to_www:
+      name: Save to /config/www
+      description: Write the exported file to /config/www/ so it can be served under /local/. Set to false when only consuming the structured response.
+      required: false
+      default: true
+      selector:
+        boolean:
+    include_base64:
+      name: Include Base64 PNG
+      description: Include base64-encoded PNG bytes in the service response (png format only, when return_response is enabled).
+      required: false
+      default: false
+      selector:
+        boolean:
+    entry_id:
+      name: Config Entry ID
+      description: Optional WiFiSense Mapper config entry ID (useful when multiple hubs are configured).
+      required: false
+      example: "01JABCDEF1234567890"
+      selector:
+        text:
 
 link_node_to_area:
   name: Link Node to Area
@@ -123,3 +144,94 @@ link_node_to_area:
       example: "living_room"
       selector:
         area:
+
+get_floor_snapshot:
+  name: Get Floor Snapshot
+  description: Return a structured JSON snapshot of a floor including dimensions, access points, rooms, micro-zones, tracked persons, CSI nodes, RF links, and rendered heatmap layers.
+  fields:
+    floor_id:
+      name: Floor ID
+      description: The HA floor registry ID to inspect. Defaults to the first configured floor.
+      required: false
+      example: "ground_floor"
+      selector:
+        text:
+    include_grid:
+      name: Include Raw Grid
+      description: Include the serialized sparse spatial grid cells in the response payload.
+      required: false
+      default: false
+      selector:
+        boolean:
+    entry_id:
+      name: Config Entry ID
+      description: Optional WiFiSense Mapper config entry ID.
+      required: false
+      example: "01JABCDEF1234567890"
+      selector:
+        text:
+
+get_person_locations:
+  name: Get Person Locations
+  description: Return tracked person localization records with optional filtering by person entity, area, or home status.
+  fields:
+    person_entity_id:
+      name: Person Entity ID
+      description: Filter results to a single Home Assistant person.* entity.
+      required: false
+      example: "person.alice"
+      selector:
+        entity:
+          domain: person
+    area_id:
+      name: Area ID
+      description: Filter results to persons currently located in this area.
+      required: false
+      example: "living_room"
+      selector:
+        area:
+    home_only:
+      name: Home Only
+      description: Only include persons currently marked as home (not Away).
+      required: false
+      default: false
+      selector:
+        boolean:
+    entry_id:
+      name: Config Entry ID
+      description: Optional WiFiSense Mapper config entry ID.
+      required: false
+      example: "01JABCDEF1234567890"
+      selector:
+        text:
+
+get_coverage_report:
+  name: Get Coverage Report
+  description: Return mesh Wi-Fi coverage statistics across Home Assistant Areas, AP health metrics, unassigned APs, and active repair issues.
+  fields:
+    entry_id:
+      name: Config Entry ID
+      description: Optional WiFiSense Mapper config entry ID.
+      required: false
+      example: "01JABCDEF1234567890"
+      selector:
+        text:
+
+get_rf_sensing_status:
+  name: Get RF Sensing Status
+  description: Return per-area RF disturbance scores, active link metrics, and cross-check verdicts (verified occupants vs. unidentified motion).
+  fields:
+    area_id:
+      name: Area ID
+      description: Optional HA area registry ID to filter status and links.
+      required: false
+      example: "living_room"
+      selector:
+        area:
+    entry_id:
+      name: Config Entry ID
+      description: Optional WiFiSense Mapper config entry ID.
+      required: false
+      example: "01JABCDEF1234567890"
+      selector:
+        text:

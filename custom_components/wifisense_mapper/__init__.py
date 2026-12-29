@@ -8,6 +8,7 @@ Handles:
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 from pathlib import Path
@@ -15,8 +16,13 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.core import (
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    SupportsResponse,
+)
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.storage import Store
 
@@ -36,6 +42,10 @@ from .const import (
     SERVICE_CALIBRATE_VACUUM,
     SERVICE_EXPORT_MAP,
     SERVICE_GENERATE_HEATMAP,
+    SERVICE_GET_COVERAGE_REPORT,
+    SERVICE_GET_FLOOR_SNAPSHOT,
+    SERVICE_GET_PERSON_LOCATIONS,
+    SERVICE_GET_RF_SENSING_STATUS,
     SERVICE_LEARN_BASELINE,
     SERVICE_LINK_NODE_AREA,
     SERVICE_START_SCAN,
@@ -51,6 +61,7 @@ from .engine.baseline import BaselineLearner
 from .engine.grid import SpatialGrid
 from .engine.vacuum_align import VacuumMapAligner
 from .issues import async_clear_all_entry_issues
+from .websocket_api import async_register_websocket_commands
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -87,6 +98,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Register fast-path event listeners
     coordinator.async_setup_event_listeners()
+
+    # Register WebSocket API commands (once per Home Assistant instance)
+    async_register_websocket_commands(hass)
 
     # Register services (once, even with multiple entries)
     if not hass.services.has_service(DOMAIN, SERVICE_START_SCAN):
@@ -141,6 +155,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             SERVICE_CALIBRATE_VACUUM,
             SERVICE_EXPORT_MAP,
             SERVICE_LINK_NODE_AREA,
+            SERVICE_GET_FLOOR_SNAPSHOT,
+            SERVICE_GET_PERSON_LOCATIONS,
+            SERVICE_GET_COVERAGE_REPORT,
+            SERVICE_GET_RF_SENSING_STATUS,
         ]:
             hass.services.async_remove(DOMAIN, service)
 
@@ -351,6 +369,26 @@ async def _async_options_update(hass: HomeAssistant, entry: ConfigEntry) -> None
 # ─── Service registration ─────────────────────────────────────────────────────
 
 
+def _resolve_coordinator(
+    hass: HomeAssistant, entry_id: str | None = None
+) -> WiFiSenseCoordinator:
+    """Resolve a WiFiSenseCoordinator for service calls, raising ServiceValidationError if missing."""
+    entries: dict[str, Any] = hass.data.get(DOMAIN, {})
+    if not entries:
+        raise ServiceValidationError("WiFiSense Mapper is not loaded.")
+    if entry_id is not None:
+        entry_data = entries.get(entry_id)
+        if not entry_data or "coordinator" not in entry_data:
+            raise ServiceValidationError(
+                f"Unknown WiFiSense Mapper config entry_id: {entry_id}"
+            )
+        return entry_data["coordinator"]
+    first_data = next(iter(entries.values()), None)
+    if not isinstance(first_data, dict) or "coordinator" not in first_data:
+        raise ServiceValidationError("WiFiSense Mapper coordinator is unavailable.")
+    return first_data["coordinator"]
+
+
 def _register_services(hass: HomeAssistant) -> None:
     """Register all wifisense_mapper services."""
 
@@ -431,24 +469,62 @@ def _register_services(hass: HomeAssistant) -> None:
                     "Calibration failed. Provide at least 3 non-collinear point pairs."
                 )
 
-    async def handle_export_map(call: ServiceCall) -> None:
+    async def handle_export_map(call: ServiceCall) -> ServiceResponse:
         floor_id: str = call.data["floor_id"]
         fmt: str = call.data.get("format", "png")
         layer: str = call.data.get("layer", LAYER_SIGNAL)
+        save_to_www: bool = bool(call.data.get("save_to_www", True))
+        include_base64: bool = bool(call.data.get("include_base64", False))
+        entry_id: str | None = call.data.get("entry_id")
 
-        for entry_data in hass.data.get(DOMAIN, {}).values():
-            coordinator: WiFiSenseCoordinator = entry_data["coordinator"]
+        coordinators = (
+            [_resolve_coordinator(hass, entry_id)]
+            if entry_id is not None
+            else [
+                entry_data["coordinator"]
+                for entry_data in hass.data.get(DOMAIN, {}).values()
+            ]
+        )
+        if not coordinators:
+            raise ServiceValidationError("WiFiSense Mapper is not loaded.")
+
+        def _write_text(path: Path, content: str) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+
+        def _write_bytes(path: Path, content: bytes) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+
+        response: ServiceResponse = None
+        for coordinator in coordinators:
             if fmt == "json":
                 grid = coordinator.grids.get(floor_id)
                 if grid is None:
                     raise HomeAssistantError(f"No grid data for floor: {floor_id}")
                 data = grid.to_dict()
-                out_path = (
-                    Path(hass.config.config_dir) / "www" / f"wifisense_{floor_id}.json"
-                )
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                out_path.write_text(json.dumps(data, indent=2))
-                _LOGGER.info("Grid JSON exported to %s", out_path)
+                file_path_str: str | None = None
+                url_str: str | None = None
+                if save_to_www:
+                    out_path = (
+                        Path(hass.config.config_dir)
+                        / "www"
+                        / f"wifisense_{floor_id}.json"
+                    )
+                    await hass.async_add_executor_job(
+                        _write_text, out_path, json.dumps(data, indent=2)
+                    )
+                    file_path_str = str(out_path)
+                    url_str = f"/local/wifisense_{floor_id}.json"
+                    _LOGGER.info("Grid JSON exported to %s", out_path)
+                if call.return_response:
+                    response = {
+                        "floor_id": floor_id,
+                        "format": "json",
+                        "file_path": file_path_str,
+                        "url": url_str,
+                        "grid": data,
+                    }
             else:
                 images = coordinator.heatmap_images.get(floor_id, {})
                 png = images.get(layer)
@@ -456,14 +532,59 @@ def _register_services(hass: HomeAssistant) -> None:
                     raise HomeAssistantError(
                         f"No heatmap rendered for floor={floor_id} layer={layer}"
                     )
-                out_path = (
-                    Path(hass.config.config_dir)
-                    / "www"
-                    / f"wifisense_{floor_id}_{layer}.png"
-                )
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                out_path.write_bytes(png)
-                _LOGGER.info("Heatmap PNG exported to %s", out_path)
+                file_path_str = None
+                url_str = None
+                if save_to_www:
+                    out_path = (
+                        Path(hass.config.config_dir)
+                        / "www"
+                        / f"wifisense_{floor_id}_{layer}.png"
+                    )
+                    await hass.async_add_executor_job(_write_bytes, out_path, png)
+                    file_path_str = str(out_path)
+                    url_str = f"/local/wifisense_{floor_id}_{layer}.png"
+                    _LOGGER.info("Heatmap PNG exported to %s", out_path)
+                if call.return_response:
+                    payload: dict[str, Any] = {
+                        "floor_id": floor_id,
+                        "format": "png",
+                        "layer": layer,
+                        "file_path": file_path_str,
+                        "url": url_str,
+                        "image_entity_id": f"image.{floor_id}_{layer}_heatmap",
+                        "size_bytes": len(png),
+                    }
+                    if include_base64:
+                        payload["png_base64"] = base64.b64encode(png).decode("ascii")
+                    response = payload
+
+        return response if call.return_response else None
+
+    async def handle_get_floor_snapshot(call: ServiceCall) -> ServiceResponse:
+        coordinator = _resolve_coordinator(hass, call.data.get("entry_id"))
+        try:
+            return coordinator.get_floor_snapshot(
+                floor_id=call.data.get("floor_id"),
+                include_grid=bool(call.data.get("include_grid", False)),
+            )
+        except KeyError as exc:
+            raise ServiceValidationError(str(exc)) from exc
+
+    async def handle_get_person_locations(call: ServiceCall) -> ServiceResponse:
+        coordinator = _resolve_coordinator(hass, call.data.get("entry_id"))
+        return coordinator.get_person_locations(
+            person_entity_id=call.data.get("person_entity_id"),
+            area_id=call.data.get("area_id"),
+            home_only=bool(call.data.get("home_only", False)),
+        )
+
+    async def handle_get_coverage_report(call: ServiceCall) -> ServiceResponse:
+        coordinator = _resolve_coordinator(hass, call.data.get("entry_id"))
+        return coordinator.get_coverage_report()
+
+    async def handle_get_rf_sensing_status(call: ServiceCall) -> ServiceResponse:
+        coordinator = _resolve_coordinator(hass, call.data.get("entry_id"))
+        return coordinator.get_rf_sensing_status(area_id=call.data.get("area_id"))
 
     async def handle_link_node_area(call: ServiceCall) -> None:
         node_id: str = call.data["node_id"]
@@ -527,8 +648,12 @@ def _register_services(hass: HomeAssistant) -> None:
                 vol.Optional("layer", default=LAYER_SIGNAL): vol.In(
                     ["signal", "variance", "motion", "anomaly"]
                 ),
+                vol.Optional("save_to_www", default=True): cv.boolean,
+                vol.Optional("include_base64", default=False): cv.boolean,
+                vol.Optional("entry_id"): cv.string,
             }
         ),
+        supports_response=SupportsResponse.OPTIONAL,
     )
     hass.services.async_register(
         DOMAIN,
@@ -540,4 +665,54 @@ def _register_services(hass: HomeAssistant) -> None:
                 vol.Required("area_id"): cv.string,
             }
         ),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_GET_FLOOR_SNAPSHOT,
+        handle_get_floor_snapshot,
+        schema=vol.Schema(
+            {
+                vol.Optional("floor_id"): cv.string,
+                vol.Optional("include_grid", default=False): cv.boolean,
+                vol.Optional("entry_id"): cv.string,
+            }
+        ),
+        supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_GET_PERSON_LOCATIONS,
+        handle_get_person_locations,
+        schema=vol.Schema(
+            {
+                vol.Optional("person_entity_id"): cv.string,
+                vol.Optional("area_id"): cv.string,
+                vol.Optional("home_only", default=False): cv.boolean,
+                vol.Optional("entry_id"): cv.string,
+            }
+        ),
+        supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_GET_COVERAGE_REPORT,
+        handle_get_coverage_report,
+        schema=vol.Schema(
+            {
+                vol.Optional("entry_id"): cv.string,
+            }
+        ),
+        supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_GET_RF_SENSING_STATUS,
+        handle_get_rf_sensing_status,
+        schema=vol.Schema(
+            {
+                vol.Optional("area_id"): cv.string,
+                vol.Optional("entry_id"): cv.string,
+            }
+        ),
+        supports_response=SupportsResponse.ONLY,
     )
