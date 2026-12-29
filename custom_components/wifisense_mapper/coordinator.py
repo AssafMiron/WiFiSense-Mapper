@@ -51,6 +51,7 @@ from .const import (
     CONF_ROUTER_TYPE,
     CONF_STALE_MAC_THRESHOLD_HOURS,
     CONF_STATIONARY_DEVICES,
+    CONF_USE_BLE_TRACKERS,
     CONF_USE_COMPANION_APP,
     CONF_VACUUM_ENTITIES,
     DEFAULT_ADAPTIVE_POLLING,
@@ -67,6 +68,7 @@ from .const import (
     DEFAULT_RF_SENSITIVITY,
     DEFAULT_RF_WALL_BLEED_SUPPRESSION,
     DEFAULT_STALE_MAC_THRESHOLD_HOURS,
+    DEFAULT_USE_BLE_TRACKERS,
     DEFAULT_USE_COMPANION_APP,
     DOMAIN,
     ISSUE_COMPANION_UNREACHABLE,
@@ -195,6 +197,12 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             entry.options.get(
                 CONF_USE_COMPANION_APP,
                 entry.data.get(CONF_USE_COMPANION_APP, DEFAULT_USE_COMPANION_APP),
+            )
+        )
+        self.use_ble_trackers: bool = bool(
+            entry.options.get(
+                CONF_USE_BLE_TRACKERS,
+                entry.data.get(CONF_USE_BLE_TRACKERS, DEFAULT_USE_BLE_TRACKERS),
             )
         )
         self.allow_hostname_fallback: bool = bool(
@@ -426,13 +434,20 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if p.companion_app
             for sid in p.companion_app.sensor_entity_ids
         )
+        before_ble_sensors = frozenset(
+            sid
+            for p in self._person_sync_profiles.values()
+            if p.ble_room
+            for sid in p.ble_room.sensor_entity_ids
+        )
 
-        # A. Auto-sync all HA person.* entities with Wi-Fi or Companion App trackers
+        # A. Auto-sync all HA person.* entities with Wi-Fi, BLE, or Companion App trackers
         if self.auto_sync_ha_persons:
             profiles = discover_ha_person_profiles(
                 self.hass,
                 excluded_persons=self.excluded_persons,
                 include_companion=self.use_companion_app_sensors,
+                include_ble=self.use_ble_trackers,
             )
             self._person_sync_profiles = profiles
             for person_eid, profile in profiles.items():
@@ -458,11 +473,13 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 all_synced_tids = list(profile.router_tracker_entity_ids)
                 if profile.companion_app and profile.companion_app.tracker_entity_id:
                     all_synced_tids.append(profile.companion_app.tracker_entity_id)
+                all_synced_tids.extend(profile.ble_tracker_entity_ids)
                 tracker.synced_device_trackers = all_synced_tids
                 tracker.latest_state.synced_device_trackers = list(all_synced_tids)
                 tracker.latest_state.companion_app_linked = (
                     profile.companion_app is not None
                 )
+                tracker.latest_state.ble_room_linked = profile.ble_room is not None
                 self._person_tracker_memberships[person_eid] = frozenset(
                     all_synced_tids
                 )
@@ -591,10 +608,17 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if p.companion_app
             for sid in p.companion_app.sensor_entity_ids
         )
+        after_ble_sensors = frozenset(
+            sid
+            for p in self._person_sync_profiles.values()
+            if p.ble_room
+            for sid in p.ble_room.sensor_entity_ids
+        )
         return (
             changed
             or before_snapshot != after_snapshot
             or before_companion_sensors != after_companion_sensors
+            or before_ble_sensors != after_ble_sensors
         )
 
     def _warn_if_randomized_mac(
@@ -763,6 +787,12 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     entities_to_track.add(profile.companion_app.tracker_entity_id)
                 for sid in profile.companion_app.sensor_entity_ids:
                     entities_to_track.add(sid)
+            if self.use_ble_trackers:
+                for tid in profile.ble_tracker_entity_ids:
+                    entities_to_track.add(tid)
+                if profile.ble_room:
+                    for sid in profile.ble_room.sensor_entity_ids:
+                        entities_to_track.add(sid)
 
         # Defensive guard: filter out any entities belonging to our own domain or person.*
         safe_entities = [
@@ -1795,6 +1825,11 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if (profile and self.use_companion_app_sensors)
                 else None
             )
+            ble = (
+                profile.ble_room
+                if (profile and self.use_ble_trackers)
+                else None
+            )
 
             companion_ap_mac: str | None = (
                 match_bssid_to_ap(
@@ -1943,6 +1978,20 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 is_connected = True
                 tracker.latest_state.mac_resolution_source = "companion_direct"
 
+            # Tier 6: BLE / Private BLE Device / Bermuda room-level fusion
+            ble_has_room = bool(
+                ble is not None and ble.area_id and ble.is_home is not False
+            )
+            tracker.has_live_ble_room = ble_has_room
+            tracker.latest_state.ble_room_linked = ble is not None
+            tracker.latest_state.ble_indicators = (
+                ble.to_dict() if ble is not None else {}
+            )
+
+            if not is_connected and ble_has_room:
+                is_connected = True
+                tracker.latest_state.mac_resolution_source = "ble_room_sensor"
+
             tracker.latest_state.companion_app_linked = companion is not None
             tracker.latest_state.companion_indicators = (
                 companion.to_dict() if companion is not None else {}
@@ -1951,14 +2000,24 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ap_obj = self.ap_stats.get(ap_mac) if ap_mac else None
             ap_name = ap_obj.name if ap_obj else None
 
+            area_id = (
+                (client and client.area_id)
+                or (ap_obj and ap_obj.area_id)
+                or (ble.area_id if (ble_has_room and ble is not None) else None)
+            )
             floor_id = (
                 (client and client.floor_id)
                 or (ap_obj and ap_obj.floor_id)
                 or (client and self._resolve_floor_for_client(client))
-                or "default"
+                or None
             )
+            if floor_id is None and area_id:
+                area_floor = get_floor_for_area(self.hass, area_id)
+                if area_floor:
+                    floor_id = area_floor.floor_id
+            if floor_id is None:
+                floor_id = "default"
             floor_name = get_floor_name_from_id(self.hass, floor_id)
-            area_id = (client and client.area_id) or (ap_obj and ap_obj.area_id) or None
             area_name = (
                 get_area_name_from_id(self.hass, area_id)
                 if area_id
@@ -2035,6 +2094,11 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 companion_on_home_wifi=companion_on_home_wifi,
                 companion_activity=companion.detected_activity if companion else None,
                 companion_is_charging=companion.is_charging if companion else None,
+                ha_person_is_home=profile.non_wifisense_home if profile else None,
+                ble_distance_m=(
+                    ble.distance_m if (ble_has_room and ble is not None) else None
+                ),
+                has_live_area_sensor=ble_has_room,
             )
 
     def _check_stale_person_macs(self) -> None:

@@ -486,12 +486,18 @@ class AreaCoverageSensor(WiFiSenseBaseSensor):
 
 
 def _person_available(coordinator: WiFiSenseCoordinator, tracker_key: str) -> bool:
-    """Return True when router telemetry is available OR live Companion App Wi-Fi covers this person."""
+    """Return True when router telemetry is available OR live Companion Wi-Fi/BLE covers this person."""
     if coordinator.router_client is None or coordinator.router_available:
         return True
     engine = getattr(coordinator, "localization_engine", None)
     tracker = engine.get_tracker(tracker_key) if (engine and hasattr(engine, "get_tracker")) else None
-    return bool(tracker and getattr(tracker, "has_live_companion_wifi", False))
+    return bool(
+        tracker
+        and (
+            getattr(tracker, "has_live_companion_wifi", False)
+            or getattr(tracker, "has_live_ble_room", False)
+        )
+    )
 
 
 class WifiSensePersonLocationSensor(WiFiSenseBaseSensor):

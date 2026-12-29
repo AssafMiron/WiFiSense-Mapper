@@ -42,6 +42,7 @@ CONF_MICRO_ZONES: Final = (
 )
 CONF_AUTO_SYNC_HA_PERSONS: Final = "auto_sync_ha_persons"
 CONF_USE_COMPANION_APP: Final = "use_companion_app_sensors"
+CONF_USE_BLE_TRACKERS: Final = "use_ble_trackers"
 CONF_ALLOW_HOSTNAME_FALLBACK: Final = "allow_hostname_fallback"
 CONF_STALE_MAC_THRESHOLD_HOURS: Final = "stale_mac_threshold_hours"
 CONF_EXCLUDED_PERSONS: Final = "excluded_persons"
@@ -91,6 +92,7 @@ DEFAULT_RF_COINCIDENCE_WINDOW_S: Final = 15.0  # seconds
 DEFAULT_RF_WALL_BLEED_SUPPRESSION: Final = True
 DEFAULT_AUTO_SYNC_HA_PERSONS: Final = True
 DEFAULT_USE_COMPANION_APP: Final = True
+DEFAULT_USE_BLE_TRACKERS: Final = True
 DEFAULT_ALLOW_HOSTNAME_FALLBACK: Final = False
 DEFAULT_STALE_MAC_THRESHOLD_HOURS: Final = 24
 

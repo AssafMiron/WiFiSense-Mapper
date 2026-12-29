@@ -245,7 +245,13 @@ class WifiSenseDeviceTracker(CoordinatorEntity[WiFiSenseCoordinator], TrackerEnt
             if (engine and hasattr(engine, "get_tracker"))
             else None
         )
-        return bool(tracker and getattr(tracker, "has_live_companion_wifi", False))
+        return bool(
+            tracker
+            and (
+                getattr(tracker, "has_live_companion_wifi", False)
+                or getattr(tracker, "has_live_ble_room", False)
+            )
+        )
 
     @property
     def is_connected(self) -> bool:
@@ -259,7 +265,7 @@ class WifiSenseDeviceTracker(CoordinatorEntity[WiFiSenseCoordinator], TrackerEnt
             p_state
             and p_state.activity != "Away"
             and p_state.confidence > 0.0
-            and p_state.mac_resolution_source == "companion_direct"
+            and p_state.mac_resolution_source in ("companion_direct", "ble_room_sensor")
         )
 
     @property
@@ -339,6 +345,8 @@ class WifiSenseDeviceTracker(CoordinatorEntity[WiFiSenseCoordinator], TrackerEnt
                     "mac_resolution_source": p_state.mac_resolution_source,
                     "companion_app_linked": p_state.companion_app_linked,
                     "companion_indicators": dict(p_state.companion_indicators),
+                    "ble_room_linked": p_state.ble_room_linked,
+                    "ble_indicators": dict(p_state.ble_indicators),
                 }
             )
 

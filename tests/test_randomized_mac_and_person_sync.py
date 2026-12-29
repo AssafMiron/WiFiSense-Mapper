@@ -861,3 +861,173 @@ async def test_person_sync_storage_round_trip(hass: HomeAssistant) -> None:
     assert "persisted-phone" in t2.known_hostnames
     assert t2.mac_last_seen["8e:aa:bb:cc:dd:ee"] == 1700000000.0
     assert ent_reg.async_get(mob_dt_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_ble_private_ble_bermuda_fusion_and_availability(
+    hass: HomeAssistant,
+) -> None:
+    """Private BLE / Bermuda room & distance sensors provide MAC-independent room tracking."""
+    from homeassistant.helpers import area_registry as ar
+
+    area_reg = ar.async_get(hass)
+    office = area_reg.async_get_or_create("Office")
+
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+    ble_entry = MockConfigEntry(domain="bermuda", entry_id="bermuda_e")
+    ble_entry.add_to_hass(hass)
+    ble_dev = dev_reg.async_get_or_create(
+        config_entry_id=ble_entry.entry_id,
+        identifiers={("bermuda", "irk_alice_watch")},
+        name="Alice Watch",
+    )
+    ble_dt = ent_reg.async_get_or_create(
+        domain="device_tracker",
+        platform="private_ble_device",
+        unique_id="alice_watch_tracker",
+        device_id=ble_dev.id,
+        config_entry=ble_entry,
+    )
+    area_sensor = ent_reg.async_get_or_create(
+        domain="sensor",
+        platform="bermuda",
+        unique_id="alice_watch_area",
+        device_id=ble_dev.id,
+        config_entry=ble_entry,
+    )
+    dist_sensor = ent_reg.async_get_or_create(
+        domain="sensor",
+        platform="bermuda",
+        unique_id="alice_watch_distance",
+        device_id=ble_dev.id,
+        config_entry=ble_entry,
+    )
+    hass.states.async_set(
+        ble_dt.entity_id, "home", {"source_type": "bluetooth_le"}
+    )
+    hass.states.async_set(area_sensor.entity_id, "Office")
+    hass.states.async_set(dist_sensor.entity_id, "1.8")
+
+    hass.states.async_set(
+        "person.alice_ble",
+        "home",
+        {"friendly_name": "Alice BLE", "device_trackers": [ble_dt.entity_id]},
+    )
+
+    ws_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="ws_ble",
+        data={CONF_ROUTER_TYPE: ROUTER_TYPE_NONE},
+        options={CONF_AUTO_SYNC_HA_PERSONS: True, CONF_FAST_EVENT_PUSH: True},
+    )
+    ws_entry.add_to_hass(hass)
+
+    coord = WiFiSenseCoordinator(hass, ws_entry, router_client=None)
+    coord.grids["default"] = SpatialGrid("default")
+    await coord.async_initialize()
+    coord.async_setup_event_listeners()
+    coord._update_person_localizations()
+    coord.data = coord._current_data()
+
+    tracker = coord.localization_engine.trackers["person.alice_ble"]
+    assert tracker.has_live_ble_room is True
+    assert tracker.latest_state.ble_room_linked is True
+    assert tracker.latest_state.mac_resolution_source == "ble_room_sensor"
+    assert tracker.latest_state.area_id == office.id
+    assert tracker.latest_state.area_name == "Office"
+    assert tracker.latest_state.distance_m == 1.8
+
+    # Stay available even if router goes down
+    coord.router_client = MagicMock()
+    coord.router_available = False
+    dev_info = DeviceInfo(identifiers={(DOMAIN, "test_ble")})
+    loc_sensor = WifiSensePersonLocationSensor(
+        coord, ws_entry, "person.alice_ble", "Alice BLE", dev_info
+    )
+    dt_entity = WifiSenseDeviceTracker(coord, ws_entry, "person.alice_ble", dev_info)
+    assert loc_sensor.available is True
+    assert dt_entity.available is True
+    assert dt_entity.is_connected is True
+    assert dt_entity.extra_state_attributes["ble_room_linked"] is True
+    assert dt_entity.extra_state_attributes["ble_indicators"]["area_name"] == "Office"
+
+    coord.async_unload_listeners()
+
+
+@pytest.mark.asyncio
+async def test_loop_safe_non_wifisense_home_authority(hass: HomeAssistant) -> None:
+    """non_wifisense_home ignores WiFiSense trackers, holds home on standby, and sets Away promptly."""
+    ent_reg = er.async_get(hass)
+    gps_entry = MockConfigEntry(domain="gpslogger", entry_id="gps_e")
+    gps_entry.add_to_hass(hass)
+    gps_dt = ent_reg.async_get_or_create(
+        domain="device_tracker",
+        platform="gpslogger",
+        unique_id="bob_gps",
+        config_entry=gps_entry,
+    )
+    ws_dt = ent_reg.async_get_or_create(
+        domain="device_tracker",
+        platform=DOMAIN,
+        unique_id="ws_tracker_person.bob_ha",
+    )
+    hass.states.async_set(gps_dt.entity_id, "home", {"source_type": "gps"})
+    hass.states.async_set(ws_dt.entity_id, "not_home")
+    hass.states.async_set(
+        "person.bob_ha",
+        "home",
+        {"friendly_name": "Bob HA", "device_trackers": [gps_dt.entity_id, ws_dt.entity_id]},
+    )
+
+    # Person with only non-WiFiSense BLE tracker: home holds after STANDBY_MAX_AGE_S
+    tracker = PersonTracker(
+        mac="d4:5d:64:11:22:99",
+        person_entity_id="person.bob_ha",
+        person_name="Bob HA",
+    )
+    tracker.latest_state.last_seen_ts = time.time() - (STANDBY_MAX_AGE_S + 120)
+    st_home = tracker.update(
+        ap_mac=None,
+        rssi=None,
+        floor_id="default",
+        floor_name="Ground Floor",
+        area_id=None,
+        area_name="Home",
+        ap_pos_m=None,
+        grid_width_m=10.0,
+        grid_height_m=10.0,
+        is_connected=False,
+        ha_person_is_home=True,
+        now_ts=time.time(),
+    )
+    assert st_home.activity == STATE_STATIONARY
+    assert st_home.confidence == 0.25
+
+    # Non-WiFiSense trackers say not_home -> immediate Away
+    st_away = tracker.update(
+        ap_mac=None,
+        rssi=None,
+        floor_id="default",
+        floor_name="Ground Floor",
+        area_id=None,
+        area_name="Home",
+        ap_pos_m=None,
+        grid_width_m=10.0,
+        grid_height_m=10.0,
+        is_connected=False,
+        ha_person_is_home=False,
+        now_ts=time.time(),
+    )
+    assert st_away.activity == STATE_AWAY
+    assert st_away.confidence == 0.0
+
+
+def test_strings_and_en_json_parity() -> None:
+    """strings.json and translations/en.json must remain byte-for-byte identical."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent / "custom_components" / "wifisense_mapper"
+    assert (root / "strings.json").read_text(encoding="utf-8") == (
+        root / "translations" / "en.json"
+    ).read_text(encoding="utf-8")

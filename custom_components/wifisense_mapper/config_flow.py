@@ -34,6 +34,7 @@ from .const import (
     CONF_ROUTER_USERNAME,
     CONF_STALE_MAC_THRESHOLD_HOURS,
     CONF_STATIONARY_DEVICES,
+    CONF_USE_BLE_TRACKERS,
     CONF_USE_COMPANION_APP,
     CONF_VACUUM_ENTITIES,
     DEFAULT_ADAPTIVE_POLLING,
@@ -50,6 +51,7 @@ from .const import (
     DEFAULT_RF_SENSITIVITY,
     DEFAULT_RF_WALL_BLEED_SUPPRESSION,
     DEFAULT_STALE_MAC_THRESHOLD_HOURS,
+    DEFAULT_USE_BLE_TRACKERS,
     DEFAULT_USE_COMPANION_APP,
     DOMAIN,
     ROUTER_TYPE_DECO,
@@ -767,6 +769,7 @@ class WiFiSenseOptionsFlow(config_entries.OptionsFlow):
             for key in (
                 CONF_AUTO_SYNC_HA_PERSONS,
                 CONF_USE_COMPANION_APP,
+                CONF_USE_BLE_TRACKERS,
                 CONF_ALLOW_HOSTNAME_FALLBACK,
                 CONF_STALE_MAC_THRESHOLD_HOURS,
                 CONF_EXCLUDED_PERSONS,
@@ -809,6 +812,10 @@ class WiFiSenseOptionsFlow(config_entries.OptionsFlow):
             vol.Optional(
                 CONF_USE_COMPANION_APP,
                 default=current.get(CONF_USE_COMPANION_APP, DEFAULT_USE_COMPANION_APP),
+            ): bool,
+            vol.Optional(
+                CONF_USE_BLE_TRACKERS,
+                default=current.get(CONF_USE_BLE_TRACKERS, DEFAULT_USE_BLE_TRACKERS),
             ): bool,
             vol.Optional(
                 CONF_ALLOW_HOSTNAME_FALLBACK,
@@ -871,9 +878,15 @@ class WiFiSenseOptionsFlow(config_entries.OptionsFlow):
                     if st.companion_app_linked and ind_keys
                     else (" | Companion linked" if st.companion_app_linked else "")
                 )
+                ble_area = st.ble_indicators.get("area_name")
+                ble_txt = (
+                    f" | BLE: {ble_area}"
+                    if st.ble_room_linked and ble_area
+                    else (" | BLE linked" if st.ble_room_linked else "")
+                )
                 sync_lines.append(
                     f"• **{tracker.person_name}** — `{mac_txt}`{rand_badge} "
-                    f"(source: `{st.mac_resolution_source}`){comp_txt}"
+                    f"(source: `{st.mac_resolution_source}`){comp_txt}{ble_txt}"
                 )
 
         sync_summary = (
