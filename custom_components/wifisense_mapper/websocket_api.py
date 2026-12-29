@@ -9,7 +9,6 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
-import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 
@@ -17,6 +16,11 @@ from .const import DOMAIN
 
 if TYPE_CHECKING:
     from .coordinator import WiFiSenseCoordinator
+
+try:
+    import probatio as vol
+except ImportError:
+    import voluptuous as vol  # type: ignore[no-redef]
 
 _LOGGER = logging.getLogger(__name__)
 _WS_REGISTERED_KEY = f"{DOMAIN}_ws_registered"

@@ -267,7 +267,7 @@ def extract_mac_from_device_tracker(hass: HomeAssistant, entity_id: str) -> str 
                         device = dev
                         break
             if device is not None:
-                for conn_type, conn_val in device.connections:
+                for conn_type, conn_val in getattr(device, "connections", ()):
                     if conn_type == dr.CONNECTION_NETWORK_MAC:
                         norm = RouterClient.normalize_mac(str(conn_val))
                         if norm:

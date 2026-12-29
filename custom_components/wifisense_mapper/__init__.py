@@ -14,7 +14,6 @@ import logging
 from pathlib import Path
 from typing import Any
 
-import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import (
     HomeAssistant,
@@ -62,6 +61,11 @@ from .engine.grid import SpatialGrid
 from .engine.vacuum_align import VacuumMapAligner
 from .issues import async_clear_all_entry_issues
 from .websocket_api import async_register_websocket_commands
+
+try:
+    import probatio as vol
+except ImportError:
+    import voluptuous as vol  # type: ignore[no-redef]
 
 _LOGGER = logging.getLogger(__name__)
 
