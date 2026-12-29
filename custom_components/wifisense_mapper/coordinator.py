@@ -237,6 +237,8 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._external_trackers: dict[str, str] = {}  # entity_id -> orig_mac
         self._learned_bssid_map: dict[str, str] = {}  # bssid -> ap_mac
         self._persisted_person_state: dict[str, Any] = {}
+        self._client_first_seen_ts: dict[str, float] = {}
+        self._initial_router_poll_done: bool = False
         self._person_sync_profiles: dict[str, SyncedPersonProfile] = {}
         self._person_tracker_memberships: dict[str, frozenset[str]] = {}
         self._warned_randomized_macs: set[str] = set()
@@ -415,7 +417,7 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def sync_ha_persons(self) -> bool:
         """Reconcile HA person.* entities and manual person_tags into localization trackers.
 
-        Returns True if any tracker's known MACs, synced trackers, or companion sensors changed.
+        Returns True if any tracker's known MACs, synced trackers, or companion/BLE sensors changed.
         """
         from .clients.base import RouterClient
 
@@ -627,17 +629,21 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         person_name: str,
         person_entity_id: str | None = None,
     ) -> None:
-        """Emit a one-time advisory warning when a locally administered MAC is seen."""
+        """Emit a one-time debug note when a locally administered MAC is seen.
+
+        Fixed per-SSID private MACs remain stable on a home network and work normally;
+        warnings/repair issues are reserved for actual staleness or rotation.
+        """
         norm = mac.lower()
         if norm in self._warned_randomized_macs:
             return
         self._warned_randomized_macs.add(norm)
         target = f"{person_name} ({person_entity_id})" if person_entity_id else person_name
-        _LOGGER.warning(
-            "Randomized (private/locally administered) Wi-Fi MAC %s detected for %s. "
-            "WiFiSense will track it dynamically via HA Person Sync and Companion App "
-            "indicators when available, but disabling MAC randomization (use Phone/Device "
-            "MAC for your home SSID) is recommended for maximum reliability.",
+        _LOGGER.debug(
+            "Locally administered (private/randomized) Wi-Fi MAC %s observed for %s. "
+            "Fixed per-SSID private MACs work normally; if this device rotates MACs "
+            "periodically, WiFiSense will correlate it via HA Person Sync, Companion App "
+            "BSSID/IP, or Private BLE / Bermuda room sensors.",
             norm,
             target,
         )
@@ -1775,6 +1781,29 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 best_score = score
         return best
 
+    def _record_router_client_appearances(self, now: float) -> None:
+        """Track when router client MACs first appeared for safe AP transition matching.
+
+        Pre-existing clients seen on the very first non-empty snapshot receive
+        timestamp ``0.0`` so startup devices are never mistaken for newly rotated MACs.
+        """
+        current_macs = {m.lower() for m in self.router_clients}
+        if not current_macs:
+            return
+
+        if not self._initial_router_poll_done:
+            self._client_first_seen_ts = {mac: 0.0 for mac in current_macs}
+            self._initial_router_poll_done = True
+            return
+
+        # Prune departed clients so a returning MAC gets a fresh timestamp
+        for gone in [m for m in self._client_first_seen_ts if m not in current_macs]:
+            del self._client_first_seen_ts[gone]
+
+        for mac in current_macs:
+            if mac not in self._client_first_seen_ts:
+                self._client_first_seen_ts[mac] = now
+
     def _update_person_localizations(self) -> None:
         """Calculate real-time position, micro-zone, and activity for all configured person trackers."""
         import math
@@ -1785,6 +1814,7 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         from .registry_helpers import get_area_name_from_id, get_floor_name_from_id
 
         now = time.time()
+        self._record_router_client_appearances(now)
         home_ssids = {
             c.ssid.strip().lower()
             for c in self.router_clients.values()
@@ -1813,7 +1843,8 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 claimed_macs.add(client.mac.lower())
             resolved_clients[key] = (client, source)
 
-        # Second pass: IP correlation, opt-in hostname fallback, Companion App fusion, and tracking update
+        # Second pass: IP correlation, AP transition match, hostname fallback,
+        # Companion App BSSID/RSSI direct path, BLE/Bermuda room fusion, and tracking update
         for key, tracker in self.localization_engine.trackers.items():
             profile = (
                 self._person_sync_profiles.get(tracker.person_entity_id)
@@ -1852,7 +1883,7 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             client, resolution_source = resolved_clients.get(key, (None, "manual_tag"))
 
-            # Tier 3: Companion App LAN IP -> router client randomized MAC auto-recovery
+            # Tier 3: Companion App LAN IP -> router client randomized MAC auto-recovery (Android)
             if (
                 client is None
                 and companion is not None
@@ -1880,6 +1911,59 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             tracker.person_name,
                         )
                         break
+
+            # Tier 3.5: AP + newly-appeared randomized MAC transition match (iOS & Android)
+            if (
+                client is None
+                and companion is not None
+                and companion_ap_mac is not None
+                and companion.is_home is not False
+                and self._initial_router_poll_done
+            ):
+                other_known_macs: set[str] = set()
+                for o_key, o_tracker in self.localization_engine.trackers.items():
+                    if o_key == key:
+                        continue
+                    other_known_macs.update(m.lower() for m in o_tracker.known_macs)
+                    if o_tracker.mac:
+                        other_known_macs.add(o_tracker.mac.lower())
+                forced_stationary: set[str] = getattr(
+                    self.rf_detector.classifier, "_forced_stationary", set()
+                )
+                ap_candidates: list[ClientInfo] = []
+                for cand in self.router_clients.values():
+                    norm_cand_mac = cand.mac.lower()
+                    if cand.ap_mac != companion_ap_mac:
+                        continue
+                    if norm_cand_mac in claimed_macs:
+                        continue
+                    if not RouterClient.is_randomized_mac(norm_cand_mac):
+                        continue
+                    if norm_cand_mac in other_known_macs:
+                        continue
+                    if norm_cand_mac in forced_stationary:
+                        continue
+                    first_seen = self._client_first_seen_ts.get(norm_cand_mac, 0.0)
+                    if first_seen > 0.0 and (now - first_seen) <= 300.0:
+                        ap_candidates.append(cand)
+                if len(ap_candidates) == 1:
+                    matched_cand = ap_candidates[0]
+                    norm_matched = matched_cand.mac.lower()
+                    client = matched_cand
+                    resolution_source = "ap_transition_match"
+                    claimed_macs.add(norm_matched)
+                    self.rf_detector.classifier.set_excluded_macs(
+                        sorted(
+                            self.localization_engine.all_known_macs() | {norm_matched}
+                        )
+                    )
+                    _LOGGER.info(
+                        "AP transition match correlated newly appeared randomized MAC %s "
+                        "on AP %s for %s.",
+                        norm_matched,
+                        companion_ap_mac,
+                        tracker.person_name,
+                    )
 
             # Tier 4: Opt-in hostname fallback for newly rotated randomized MACs
             if (
@@ -1934,7 +2018,7 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     tracker.mac
                 )
 
-            # Companion App direct Wi-Fi telemetry fusion / fallback
+            # Tier 5: Companion App direct Wi-Fi telemetry (iOS BSSID + Android BSSID/RSSI)
             is_connected = False
             if client is not None:
                 is_connected = (
@@ -2102,7 +2186,7 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
 
     def _check_stale_person_macs(self) -> None:
-        """Detect stale manual person_tags MACs when the linked person is active elsewhere."""
+        """Detect stale person MAC mappings when the linked person is home or active elsewhere."""
         import time
 
         from .clients.base import RouterClient
@@ -2110,69 +2194,96 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not self.router_available:
             return
 
-        person_tags: dict[str, Any] = self.entry.options.get(
-            CONF_PERSON_TAGS, self.entry.data.get(CONF_PERSON_TAGS, {})
-        )
-        if not isinstance(person_tags, dict) or not person_tags:
-            if self._last_stale_person_mac_key:
-                self._last_stale_person_mac_key = ()
-                self._stale_person_mac_details = []
-                async_delete_entry_issue(
-                    self.hass, self.entry.entry_id, ISSUE_STALE_PERSON_MAC
-                )
-                self.active_issues.discard(ISSUE_STALE_PERSON_MAC)
-            return
-
         now = time.time()
         threshold_s = max(1.0, self.stale_mac_threshold_hours) * 3600.0
         stale_items: list[str] = []
 
-        for raw_mac, tag_data in person_tags.items():
-            norm_mac = RouterClient.normalize_mac(raw_mac) or raw_mac.lower()
-            if norm_mac in self.router_clients:
-                continue
+        person_tags: dict[str, Any] = self.entry.options.get(
+            CONF_PERSON_TAGS, self.entry.data.get(CONF_PERSON_TAGS, {})
+        )
+        if isinstance(person_tags, dict):
+            for raw_mac, tag_data in person_tags.items():
+                norm_mac = RouterClient.normalize_mac(raw_mac) or raw_mac.lower()
+                if norm_mac in self.router_clients:
+                    continue
 
-            person_eid = (
-                tag_data
-                if isinstance(tag_data, str)
-                else (tag_data.get("person_entity_id") if isinstance(tag_data, dict) else None)
-            )
-            if not person_eid:
-                continue
+                person_eid = (
+                    tag_data
+                    if isinstance(tag_data, str)
+                    else (
+                        tag_data.get("person_entity_id")
+                        if isinstance(tag_data, dict)
+                        else None
+                    )
+                )
+                if not person_eid:
+                    continue
 
+                tracker = self.localization_engine.get_tracker_by_person(person_eid)
+                if tracker is None:
+                    continue
+
+                profile = self._person_sync_profiles.get(person_eid)
+                person_state = self.hass.states.get(person_eid)
+                person_is_home = bool(
+                    (person_state is not None and person_state.state == "home")
+                    or (profile and profile.non_wifisense_home is True)
+                    or (
+                        profile
+                        and profile.companion_app
+                        and profile.companion_app.is_home is True
+                    )
+                )
+                active_on_other_mac = bool(
+                    tracker.mac
+                    and tracker.mac != norm_mac
+                    and tracker.mac in self.router_clients
+                )
+                last_seen = tracker.mac_last_seen.get(norm_mac, 0.0)
+                exceeded_threshold = (
+                    person_is_home
+                    and (last_seen == 0.0 or (now - last_seen) >= threshold_s)
+                )
+
+                if active_on_other_mac:
+                    stale_items.append(
+                        f"{tracker.person_name}: old MAC {norm_mac} replaced by {tracker.mac}"
+                    )
+                elif exceeded_threshold:
+                    stale_items.append(
+                        f"{tracker.person_name}: manual MAC {norm_mac} unseen while person is home"
+                    )
+
+        # Also check auto-synced persons whose synced router MACs all went unseen
+        # while the person is home and lacks live MAC-independent tracking.
+        for person_eid, profile in self._person_sync_profiles.items():
+            if not profile.synced_macs:
+                continue
             tracker = self.localization_engine.get_tracker_by_person(person_eid)
             if tracker is None:
                 continue
-
-            profile = self._person_sync_profiles.get(person_eid)
+            if tracker.mac and tracker.mac in self.router_clients:
+                continue
+            if tracker.has_live_companion_wifi or tracker.has_live_ble_room:
+                continue
             person_state = self.hass.states.get(person_eid)
             person_is_home = bool(
                 (person_state is not None and person_state.state == "home")
-                or (
-                    profile
-                    and profile.companion_app
-                    and profile.companion_app.is_home is True
-                )
+                or profile.non_wifisense_home is True
+                or (profile.companion_app and profile.companion_app.is_home is True)
             )
-            active_on_other_mac = bool(
-                tracker.mac
-                and tracker.mac != norm_mac
-                and tracker.mac in self.router_clients
-            )
-            last_seen = tracker.mac_last_seen.get(norm_mac, 0.0)
-            exceeded_threshold = (
-                person_is_home
-                and (last_seen == 0.0 or (now - last_seen) >= threshold_s)
-            )
-
-            if active_on_other_mac:
-                stale_items.append(
-                    f"{tracker.person_name}: old MAC {norm_mac} replaced by {tracker.mac}"
+            if not person_is_home:
+                continue
+            if all(m not in self.router_clients for m in profile.synced_macs):
+                latest_seen = max(
+                    (tracker.mac_last_seen.get(m, 0.0) for m in profile.synced_macs),
+                    default=0.0,
                 )
-            elif exceeded_threshold:
-                stale_items.append(
-                    f"{tracker.person_name}: manual MAC {norm_mac} unseen while person is home"
-                )
+                if latest_seen == 0.0 or (now - latest_seen) >= threshold_s:
+                    stale_items.append(
+                        f"{tracker.person_name}: synced MAC(s) {', '.join(profile.synced_macs)} "
+                        "unseen while person is home"
+                    )
 
         stale_key = tuple(sorted(stale_items))
         self._stale_person_mac_details = stale_items

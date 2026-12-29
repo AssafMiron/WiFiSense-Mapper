@@ -135,13 +135,16 @@ WiFiSense Mapper automatically creates and clears alerts in **Settings → Syste
 * **Symptom**: A tracked person stays `Away` (`0.00, 0.00`, `Distance: unknown`) after replacing a phone, reconnecting to Wi-Fi, or rotating a private MAC address.
 * **Why it happens**: Modern iOS and Android devices generate locally administered (randomized) Wi-Fi MAC addresses (second hex digit is `2`, `6`, `A`, or `E`, e.g., `8e:xx:xx:xx:xx:xx`). Static MAC tags become stale when the device rotates its address or is replaced.
 * **How WiFiSense handles it automatically**:
-  * **HA Person Auto-Sync** (`auto_sync_ha_persons`, enabled by default) watches Home Assistant `person.*` entities and automatically adopts new router `device_tracker.*` MACs whenever you update a person's trackers in HA — without losing entity history.
-  * **HA Companion App Fusion** (`use_companion_app_sensors`, enabled by default) reads `mobile_app` Wi-Fi IP, BSSID, SSID, RSSI, activity, and charging sensors to recover rotated randomized MACs, provide direct AP/RSSI fallback, and prevent false `Away` states during deep sleep.
+  * **HA Person Auto-Sync** (`auto_sync_ha_persons`, enabled by default) watches Home Assistant `person.*` entities, respects non-WiFiSense trackers for home/away authority, and automatically adopts new router `device_tracker.*` MACs whenever you update a person's trackers in HA — without losing entity history.
+  * **HA Companion App Fusion (iOS & Android)** (`use_companion_app_sensors`, enabled by default) uses AP `wifi_bssid` as a MAC-independent path on both iOS and Android (plus LAN IP and RSSI on Android). Learned `bssid → ap_mac` mappings persist across restarts. When a rotated randomized MAC joins the same AP reported by `wifi_bssid`, AP transition correlation can adopt it automatically if unambiguous.
+  * **Private BLE Device / Bermuda Room Fusion** (`use_ble_trackers`, enabled by default) uses linked HA BLE room and distance sensors (such as Apple IRK-based `private_ble_device` + Bermuda) for cryptographically stable, MAC-independent room tracking.
   * **Opt-in Hostname Fallback** (`allow_hostname_fallback`) can optionally re-bind a newly seen randomized MAC when it shares the same known device hostname.
-* **Recommended: Disable per-SSID MAC randomization on your home network**:
-  * **iOS / iPadOS**: **Settings → Wi-Fi → (i) next to your home SSID → Private Wi-Fi Address → Off** (or **Fixed** on iOS 18+).
-  * **Android / Samsung Galaxy**: **Settings → Connections → Wi-Fi → gear icon next to your home SSID → View more → MAC address type → Phone MAC**.
-  * **Pixel / Stock Android**: **Settings → Network & internet → Internet → gear icon next to your home SSID → Privacy → Use device MAC**.
+* **Fixed vs. Rotating Private Wi-Fi Addresses**:
+  * **Fixed** per-SSID randomized MACs (default on Android and iOS 18+ *Fixed*) stay stable on your home Wi-Fi and work normally — WiFiSense no longer emits warning logs just for the locally administered bit.
+  * If a device **rotates** its Wi-Fi MAC periodically, either link the **HA Companion App** / **Private BLE Device** to the `person.*` entity, or switch your home SSID to **Fixed / Phone MAC**:
+    * **iOS / iPadOS**: **Settings → Wi-Fi → (i) next to your home SSID → Private Wi-Fi Address → Fixed** (or **Off**).
+    * **Android / Samsung Galaxy**: **Settings → Connections → Wi-Fi → gear icon next to your home SSID → View more → MAC address type → Phone MAC**.
+    * **Pixel / Stock Android**: **Settings → Network & internet → Internet → gear icon next to your home SSID → Privacy → Use device MAC**.
 
 ---
 

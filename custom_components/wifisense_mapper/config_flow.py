@@ -863,15 +863,33 @@ class WiFiSenseOptionsFlow(config_entries.OptionsFlow):
             .get("coordinator")
         )
         sync_lines: list[str] = []
+        stale_randomized_macs: list[str] = []
+        stable_randomized_macs: list[str] = []
+        stale_details_text = " ".join(
+            getattr(coord, "_stale_person_mac_details", []) or []
+        ).lower()
+        router_clients = getattr(coord, "router_clients", {}) if coord else {}
+
         if coord and getattr(coord, "localization_engine", None):
             for tracker in coord.localization_engine.trackers.values():
                 st = tracker.latest_state
                 mac_txt = st.mac or "no active MAC"
-                rand_badge = " ⚠️ Randomized" if st.is_randomized_mac else ""
+                rand_badge = " (Private MAC)" if st.is_randomized_mac else ""
                 if st.is_randomized_mac and st.mac:
                     label_cand = f"{tracker.person_name} ({st.mac})"
-                    if label_cand not in randomized_macs:
-                        randomized_macs.append(label_cand)
+                    is_live_router = st.mac.lower() in router_clients
+                    is_stale = st.mac.lower() in stale_details_text or (
+                        not is_live_router
+                        and not st.companion_app_linked
+                        and not st.ble_room_linked
+                        and bool(router_clients)
+                    )
+                    if is_stale:
+                        rand_badge = " ⚠️ Stale Randomized"
+                        if label_cand not in stale_randomized_macs:
+                            stale_randomized_macs.append(label_cand)
+                    elif label_cand not in stable_randomized_macs:
+                        stable_randomized_macs.append(label_cand)
                 ind_keys = sorted(st.companion_indicators.keys())
                 comp_txt = (
                     f" | Companion: {', '.join(ind_keys)}"
@@ -892,21 +910,41 @@ class WiFiSenseOptionsFlow(config_entries.OptionsFlow):
         sync_summary = (
             "\n".join(sync_lines)
             if sync_lines
-            else "*(No persons synced yet — add a Wi-Fi or Companion App tracker to a Home Assistant Person)*"
+            else "*(No persons synced yet — add a Wi-Fi, BLE, or Companion App tracker to a Home Assistant Person)*"
         )
 
-        if randomized_macs:
+        # Include untagged/manual randomized client labels only as informational context
+        for rlabel in randomized_macs:
+            if not any(rlabel in x for x in stale_randomized_macs) and not any(
+                rlabel in x for x in stable_randomized_macs
+            ):
+                stable_randomized_macs.append(rlabel)
+
+        if stale_randomized_macs:
             randomized_warning = (
-                "\n\n> ⚠️ **Randomized (Private) Wi-Fi MAC detected** on: "
-                + ", ".join(randomized_macs[:5])
+                "\n\n> ⚠️ **Randomized MAC rotation / stale mapping detected** on: "
+                + ", ".join(stale_randomized_macs[:5])
                 + (
-                    f" (+{len(randomized_macs) - 5} more)"
-                    if len(randomized_macs) > 5
+                    f" (+{len(stale_randomized_macs) - 5} more)"
+                    if len(stale_randomized_macs) > 5
                     else ""
                 )
-                + ". WiFiSense supports these via HA Person Sync & Companion App fusion, "
-                "but for maximum reliability set **Phone/Device MAC** for your home SSID "
-                "(iOS: *Private Wi-Fi Address → Off/Fixed*; Android: *MAC address type → Phone MAC*)."
+                + ". Link the **HA Companion App** (uses AP BSSID on iOS & Android) "
+                "or **Private BLE Device / Bermuda** to your Home Assistant `person.*` "
+                "entity, or switch your home SSID to **Fixed / Phone MAC**."
+            )
+        elif stable_randomized_macs:
+            randomized_warning = (
+                "\n\n> ℹ️ **Private (Randomized) Wi-Fi MAC in use** on: "
+                + ", ".join(stable_randomized_macs[:5])
+                + (
+                    f" (+{len(stable_randomized_macs) - 5} more)"
+                    if len(stable_randomized_macs) > 5
+                    else ""
+                )
+                + ". Fixed per-SSID randomized MACs work normally. If a device rotates "
+                "MACs periodically (e.g. iOS Rotating Private Wi-Fi Address), link the "
+                "HA Companion App or Private BLE Device to the person entity."
             )
         else:
             randomized_warning = ""
