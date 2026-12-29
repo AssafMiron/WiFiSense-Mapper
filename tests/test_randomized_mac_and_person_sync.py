@@ -691,3 +691,173 @@ async def test_options_flow_person_tracking_and_diagnostics(
     assert saved["data"][CONF_ALLOW_HOSTNAME_FALLBACK] is True
     assert saved["data"][CONF_STALE_MAC_THRESHOLD_HOURS] == 12
     await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_ios_companion_app_hyphenated_unique_ids_and_bssid_direct(
+    hass: HomeAssistant,
+) -> None:
+    """iOS Companion App hyphenated unique_ids work without wifi_ip or wifi_rssi."""
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+    mobile_entry = MockConfigEntry(domain="mobile_app", entry_id="mob_ios")
+    mobile_entry.add_to_hass(hass)
+
+    dev = dev_reg.async_get_or_create(
+        config_entry_id=mobile_entry.entry_id,
+        identifiers={("mobile_app", "ios_iphone_15")},
+        name="Assaf iPhone",
+    )
+    tracker = ent_reg.async_get_or_create(
+        domain="device_tracker",
+        platform="mobile_app",
+        unique_id="1234abcd-tracker",
+        device_id=dev.id,
+        config_entry=mobile_entry,
+    )
+    hass.states.async_set(tracker.entity_id, "home", {"source_type": "gps"})
+
+    ios_sensors = [
+        ("sensor", "1234abcd-bssid", "b2:a7:b9:bb:32:32"),
+        ("sensor", "1234abcd-ssid", "unavailable"),
+        ("sensor", "1234abcd-activity", "Walking"),
+        ("sensor", "1234abcd-battery_state", "Charging"),
+    ]
+    for domain, uid, val in ios_sensors:
+        ent = ent_reg.async_get_or_create(
+            domain=domain,
+            platform="mobile_app",
+            unique_id=uid,
+            device_id=dev.id,
+            config_entry=mobile_entry,
+        )
+        hass.states.async_set(ent.entity_id, val)
+
+    hass.states.async_set(
+        "person.assaf_ios",
+        "home",
+        {"friendly_name": "Assaf iOS", "device_trackers": [tracker.entity_id]},
+    )
+
+    ws_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="ws_ios",
+        data={CONF_ROUTER_TYPE: ROUTER_TYPE_NONE},
+        options={CONF_AUTO_SYNC_HA_PERSONS: True, CONF_USE_COMPANION_APP: True},
+    )
+    ws_entry.add_to_hass(hass)
+
+    coord = WiFiSenseCoordinator(hass, ws_entry, router_client=None)
+    coord.grids["default"] = SpatialGrid("default")
+    coord.ap_stats = {
+        "b0:a7:b9:bb:32:30": APStats(
+            mac="b0:a7:b9:bb:32:30",
+            name="Office Deco",
+            area_id="office",
+            floor_id="default",
+        )
+    }
+    # Router has another device on a home SSID, but iPhone MAC isn't matched and SSID is unavailable
+    coord.router_clients = {
+        "00:11:22:33:44:55": ClientInfo(
+            mac="00:11:22:33:44:55",
+            ip="192.168.1.10",
+            ssid="HomeNet",
+            ap_mac="b0:a7:b9:bb:32:30",
+        )
+    }
+
+    await coord.async_initialize()
+    coord._update_person_localizations()
+
+    p_tracker = coord.localization_engine.trackers["person.assaf_ios"]
+    assert p_tracker.has_live_companion_wifi is True
+    assert p_tracker.latest_state.mac_resolution_source == "companion_direct"
+    assert p_tracker.latest_state.ap_mac == "b0:a7:b9:bb:32:30"
+    assert p_tracker.latest_state.activity == STATE_WALKING
+    assert p_tracker.latest_state.companion_indicators["is_charging"] is True
+
+
+@pytest.mark.asyncio
+async def test_match_bssid_extra_bssids_and_deco_bridge_harvesting(
+    hass: HomeAssistant,
+) -> None:
+    """Deco bridge harvests all MACs into APStats.extra['bssids'] and match_bssid_to_ap uses them."""
+    from custom_components.wifisense_mapper.clients.deco import DecoClient
+
+    dev_reg = dr.async_get(hass)
+    deco_entry = MockConfigEntry(domain="tplink_deco", entry_id="deco_multi_bssid")
+    deco_entry.add_to_hass(hass)
+    dev_reg.async_get_or_create(
+        config_entry_id=deco_entry.entry_id,
+        identifiers={("tplink_deco", "b4:a7:b9:11:22:39")},
+        connections={(dr.CONNECTION_NETWORK_MAC, "b0:a7:b9:11:22:30")},
+        name="Living Room Deco",
+        model="Deco XE75",
+    )
+
+    client = DecoClient(host="", username="", password="", hass=hass)
+    aps = client._get_ap_stats_from_ha_bridge()
+    assert len(aps) == 1
+    assert aps[0].mac == "b0:a7:b9:11:22:30"
+    assert "b4:a7:b9:11:22:39" in aps[0].extra["bssids"]
+
+    ap_map = {aps[0].mac: aps[0]}
+    assert match_bssid_to_ap("B4:A7:B9:11:22:39", ap_map, {}) == "b0:a7:b9:11:22:30"
+    # Byte-0 LAA/virtual AP nibble heuristic (octets 2..6 identical)
+    assert match_bssid_to_ap("b6:a7:b9:11:22:30", ap_map, {}) == "b0:a7:b9:11:22:30"
+
+
+@pytest.mark.asyncio
+async def test_person_sync_storage_round_trip(hass: HomeAssistant) -> None:
+    """Learned BSSID maps and per-person known MACs/hostnames survive HA storage round-trip."""
+    from custom_components.wifisense_mapper import (
+        _load_persisted_state,
+        _save_persisted_state,
+    )
+
+    ws_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="ws_persist",
+        data={CONF_ROUTER_TYPE: ROUTER_TYPE_NONE},
+        options={CONF_AUTO_SYNC_HA_PERSONS: True},
+    )
+    ws_entry.add_to_hass(hass)
+
+    coord1 = WiFiSenseCoordinator(hass, ws_entry, router_client=None)
+    coord1._learned_bssid_map["de:ad:be:ef:00:01"] = "b0:a7:b9:bb:32:30"
+    t1 = coord1.localization_engine.configure_person(
+        mac="8e:aa:bb:cc:dd:ee",
+        person_entity_id="person.persisted",
+        person_name="Persisted User",
+        tracker_key="person.persisted",
+    )
+    t1.known_hostnames.add("persisted-phone")
+    t1.mac_last_seen["8e:aa:bb:cc:dd:ee"] = 1700000000.0
+    await _save_persisted_state(hass, ws_entry, coord1)
+
+    hass.states.async_set(
+        "person.persisted",
+        "home",
+        {"friendly_name": "Persisted User", "device_trackers": []},
+    )
+    ent_reg = er.async_get(hass)
+    mob_entry = MockConfigEntry(domain="mobile_app", entry_id="mob_persist")
+    mob_entry.add_to_hass(hass)
+    mob_dt_id, _ = _setup_mobile_app_device(hass, mob_entry, device_name="Persist Phone")
+    hass.states.async_set(
+        "person.persisted",
+        "home",
+        {"friendly_name": "Persisted User", "device_trackers": [mob_dt_id]},
+    )
+
+    coord2 = WiFiSenseCoordinator(hass, ws_entry, router_client=None)
+    await _load_persisted_state(hass, ws_entry, coord2)
+    await coord2.async_initialize()
+
+    assert coord2._learned_bssid_map["de:ad:be:ef:00:01"] == "b0:a7:b9:bb:32:30"
+    t2 = coord2.localization_engine.trackers["person.persisted"]
+    assert "8e:aa:bb:cc:dd:ee" in t2.known_macs
+    assert "persisted-phone" in t2.known_hostnames
+    assert t2.mac_last_seen["8e:aa:bb:cc:dd:ee"] == 1700000000.0
+    assert ent_reg.async_get(mob_dt_id) is not None

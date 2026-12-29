@@ -228,6 +228,7 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._updating_fast: bool = False
         self._external_trackers: dict[str, str] = {}  # entity_id -> orig_mac
         self._learned_bssid_map: dict[str, str] = {}  # bssid -> ap_mac
+        self._persisted_person_state: dict[str, Any] = {}
         self._person_sync_profiles: dict[str, SyncedPersonProfile] = {}
         self._person_tracker_memberships: dict[str, frozenset[str]] = {}
         self._warned_randomized_macs: set[str] = set()
@@ -340,6 +341,69 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and not is_wifisense_entity(self.hass, tid.strip())
         )
 
+    def export_person_sync_state(self) -> dict[str, Any]:
+        """Export learned BSSID mappings and per-person known MACs/hostnames for storage."""
+        persons: dict[str, Any] = {}
+        for key, tracker in self.localization_engine.trackers.items():
+            persons[key] = {
+                "known_macs": sorted(tracker.known_macs),
+                "known_hostnames": sorted(tracker.known_hostnames),
+                "mac_last_seen": {
+                    mac: float(ts)
+                    for mac, ts in tracker.mac_last_seen.items()
+                    if isinstance(ts, (int, float))
+                },
+            }
+        return {
+            "learned_bssid_map": dict(self._learned_bssid_map),
+            "persons": persons,
+        }
+
+    def restore_person_sync_state(self, data: dict[str, Any]) -> None:
+        """Restore learned BSSID mappings and per-person known MACs/hostnames from storage."""
+        from .clients.base import RouterClient
+
+        if not isinstance(data, dict):
+            return
+
+        raw_bssid_map = data.get("learned_bssid_map")
+        if isinstance(raw_bssid_map, dict):
+            for raw_bssid, raw_ap in raw_bssid_map.items():
+                norm_bssid = RouterClient.normalize_mac(str(raw_bssid))
+                norm_ap = RouterClient.normalize_mac(str(raw_ap))
+                if norm_bssid and norm_ap:
+                    self._learned_bssid_map[norm_bssid] = norm_ap
+
+        raw_persons = data.get("persons")
+        if isinstance(raw_persons, dict):
+            self._persisted_person_state = dict(raw_persons)
+            for key, tracker in self.localization_engine.trackers.items():
+                self._merge_persisted_state_into_tracker(key, tracker)
+
+    def _merge_persisted_state_into_tracker(self, key: str, tracker: Any) -> None:
+        """Merge persisted known MACs, hostnames, and last-seen timestamps into a tracker."""
+        from .clients.base import RouterClient
+
+        saved = self._persisted_person_state.get(key)
+        if not isinstance(saved, dict):
+            return
+        for raw_mac in saved.get("known_macs") or []:
+            norm_mac = RouterClient.normalize_mac(str(raw_mac))
+            if norm_mac:
+                tracker.known_macs.add(norm_mac)
+        for raw_host in saved.get("known_hostnames") or []:
+            norm_host = normalize_hostname(str(raw_host))
+            if norm_host:
+                tracker.known_hostnames.add(norm_host)
+        raw_last_seen = saved.get("mac_last_seen")
+        if isinstance(raw_last_seen, dict):
+            for raw_mac, ts in raw_last_seen.items():
+                norm_mac = RouterClient.normalize_mac(str(raw_mac))
+                if norm_mac and isinstance(ts, (int, float)):
+                    existing_ts = tracker.mac_last_seen.get(norm_mac, 0.0)
+                    tracker.mac_last_seen[norm_mac] = max(existing_ts, float(ts))
+        tracker.latest_state.known_macs = sorted(tracker.known_macs)
+
     def sync_ha_persons(self) -> bool:
         """Reconcile HA person.* entities and manual person_tags into localization trackers.
 
@@ -387,6 +451,8 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if profile.person_name:
                         tracker.person_name = profile.person_name
                         tracker.latest_state.person_name = profile.person_name
+
+                self._merge_persisted_state_into_tracker(tracker.tracker_key, tracker)
 
                 tracker.synced_macs = list(profile.synced_macs)
                 all_synced_tids = list(profile.router_tracker_entity_ids)
@@ -1730,20 +1796,23 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 else None
             )
 
+            companion_ap_mac: str | None = (
+                match_bssid_to_ap(
+                    companion.wifi_bssid,
+                    self.ap_stats,
+                    self._learned_bssid_map,
+                )
+                if (companion is not None and companion.wifi_bssid)
+                else None
+            )
+
             companion_on_home_wifi = False
             if companion is not None:
-                if companion.wifi_ssid and home_ssids:
+                if companion_ap_mac is not None:
+                    companion_on_home_wifi = True
+                elif companion.wifi_ssid and home_ssids:
                     companion_on_home_wifi = (
                         companion.wifi_ssid.strip().lower() in home_ssids
-                    )
-                elif companion.wifi_bssid and not home_ssids:
-                    companion_on_home_wifi = (
-                        match_bssid_to_ap(
-                            companion.wifi_bssid,
-                            self.ap_stats,
-                            self._learned_bssid_map,
-                        )
-                        is not None
                     )
 
             client, resolution_source = resolved_clients.get(key, (None, "manual_tag"))
@@ -1843,12 +1912,10 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if (
                 ap_mac is None
                 and companion is not None
-                and companion.wifi_bssid
+                and companion_ap_mac is not None
                 and (companion_on_home_wifi or companion.is_home is True)
             ):
-                ap_mac = match_bssid_to_ap(
-                    companion.wifi_bssid, self.ap_stats, self._learned_bssid_map
-                )
+                ap_mac = companion_ap_mac
 
             rssi = client.rssi if (client and client.rssi is not None) else None
             if (
@@ -1865,10 +1932,7 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             tracker.has_live_companion_wifi = bool(
                 companion is not None
-                and (
-                    companion_on_home_wifi
-                    or (ap_mac is not None and companion.wifi_bssid)
-                )
+                and (companion_on_home_wifi or companion_ap_mac is not None)
             )
 
             if (

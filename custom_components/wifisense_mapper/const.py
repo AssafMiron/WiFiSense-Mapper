@@ -143,6 +143,7 @@ VACUUM_PLATFORMS: Final = [
 STORAGE_KEY_GRIDS: Final = f"{DOMAIN}.grids"
 STORAGE_KEY_BASELINES: Final = f"{DOMAIN}.baselines"
 STORAGE_KEY_CALIBRATION: Final = f"{DOMAIN}.calibration"
+STORAGE_KEY_PERSON_SYNC: Final = f"{DOMAIN}.person_sync"
 STORAGE_KEY_CONFIG: Final = f"{DOMAIN}.config"
 STORAGE_VERSION: Final = 1
 

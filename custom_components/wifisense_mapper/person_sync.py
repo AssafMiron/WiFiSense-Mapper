@@ -268,12 +268,20 @@ def extract_hostname_from_device_tracker(
 def _matches_suffix(
     unique_id: str, entity_id: str, suffixes: tuple[str, ...]
 ) -> bool:
-    """Check canonical unique_id suffix first (locale-independent), then entity_id suffix."""
-    uid_lower = (unique_id or "").lower()
-    eid_lower = (entity_id or "").lower()
-    return any(uid_lower.endswith(s) for s in suffixes) or any(
-        eid_lower.endswith(s) for s in suffixes
-    )
+    """Check canonical unique_id suffix first (locale-independent), then entity_id suffix.
+
+    Normalizes hyphens to underscores (iOS mobile_app uses UUID-prefixed hyphenated
+    unique_ids such as ``<uuid>-bssid`` or bare ``bssid``).
+    """
+    uid_norm = (unique_id or "").lower().replace("-", "_")
+    eid_norm = (entity_id or "").lower()
+    for suffix in suffixes:
+        bare = suffix.lstrip("_")
+        if uid_norm == bare or uid_norm.endswith(suffix):
+            return True
+        if eid_norm == bare or eid_norm.endswith(suffix):
+            return True
+    return False
 
 
 def _parse_bool_state(raw: str) -> bool | None:
@@ -560,8 +568,9 @@ def match_bssid_to_ap(
     Priority:
       1. Exact match in learned_bssid_map (if target AP still exists)
       2. Exact match in ap_stats
-      3. Unique near-MAC heuristic for multi-radio APs (bytes 2..5 identical,
-         last octet within ±16)
+      3. Known extra radio BSSIDs in APStats.extra["bssids"]
+      4. Unique near-MAC heuristic for multi-radio APs (bytes 2..6 identical,
+         or bytes 2..5 identical with last octet within ±16)
     """
     if not bssid:
         return None
@@ -576,8 +585,21 @@ def match_bssid_to_ap(
     if norm_bssid in ap_stats:
         return norm_bssid
 
-    # Multi-radio AP heuristic: octets 2..5 match (slice [3:14] = "bb:cc:dd:ee")
-    # and last octet is within ±16 of the AP's LAN MAC.
+    # Extra radio BSSIDs advertised by the AP (e.g. Deco bridge multi-interface devices)
+    for ap_mac, ap in ap_stats.items():
+        if not isinstance(ap.extra, dict):
+            continue
+        extra_bssids = ap.extra.get("bssids")
+        if not isinstance(extra_bssids, (list, tuple, set)):
+            continue
+        for cand_bssid in extra_bssids:
+            if RouterClient.normalize_mac(str(cand_bssid)) == norm_bssid:
+                return ap_mac
+
+    # Multi-radio AP heuristic:
+    # (a) octets 2..6 identical (only byte 0 LAA/virtual AP nibble differs)
+    # (b) octets 2..5 identical (slice [3:14] = "bb:cc:dd:ee") and last octet within ±16
+    bssid_tail = norm_bssid[3:]
     bssid_mid = norm_bssid[3:14]
     bssid_last = int(norm_bssid[-2:], 16)
     candidates: list[str] = []
@@ -585,7 +607,9 @@ def match_bssid_to_ap(
         norm_ap = RouterClient.normalize_mac(ap_mac)
         if not norm_ap:
             continue
-        if norm_ap[3:14] == bssid_mid:
+        if norm_ap[3:] == bssid_tail:
+            candidates.append(ap_mac)
+        elif norm_ap[3:14] == bssid_mid:
             ap_last = int(norm_ap[-2:], 16)
             if abs(bssid_last - ap_last) <= 16:
                 candidates.append(ap_mac)

@@ -108,6 +108,7 @@ async def async_get_config_entry_diagnostics(
                 "floors_configured": list(coordinator.grids.keys()),
                 "active_issues": sorted(coordinator.active_issues),
                 "person_sync_summary": person_sync_summary,
+                "learned_bssid_map": dict(coordinator._learned_bssid_map),
                 "coverage_summary": coverage,
                 "recent_logs": coordinator.get_recent_logs(max_lines=30),
             }
