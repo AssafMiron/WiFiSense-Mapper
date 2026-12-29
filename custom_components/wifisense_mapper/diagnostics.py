@@ -88,6 +88,8 @@ async def async_get_config_entry_diagnostics(
                     "synced_device_trackers": list(st.synced_device_trackers),
                     "companion_app_linked": st.companion_app_linked,
                     "companion_indicators": dict(st.companion_indicators),
+                    "ble_room_linked": st.ble_room_linked,
+                    "ble_indicators": dict(st.ble_indicators),
                 }
         diag.update(
             {
@@ -108,6 +110,7 @@ async def async_get_config_entry_diagnostics(
                 "floors_configured": list(coordinator.grids.keys()),
                 "active_issues": sorted(coordinator.active_issues),
                 "person_sync_summary": person_sync_summary,
+                "learned_bssid_map": dict(coordinator._learned_bssid_map),
                 "coverage_summary": coverage,
                 "recent_logs": coordinator.get_recent_logs(max_lines=30),
             }

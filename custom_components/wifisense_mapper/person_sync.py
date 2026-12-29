@@ -91,6 +91,50 @@ _VEHICLE_ACTIVITIES: frozenset[str] = frozenset(
     }
 )
 
+_BLE_TRACKER_PLATFORMS: frozenset[str] = frozenset(
+    {
+        "private_ble_device",
+        "bermuda",
+        "ibeacon",
+    }
+)
+
+_INVALID_AREA_STRINGS: frozenset[str] = frozenset(
+    {
+        "",
+        "unknown",
+        "unavailable",
+        "none",
+        "null",
+        "not_home",
+        "away",
+    }
+)
+
+
+@dataclass
+class BLERoomIndicators:
+    """Room-level telemetry extracted from Private BLE Device / Bermuda trackers."""
+
+    tracker_entity_id: str | None = None
+    platform: str | None = None
+    is_home: bool | None = None
+    area_id: str | None = None
+    area_name: str | None = None
+    distance_m: float | None = None
+    sensor_entity_ids: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a compact dictionary containing only populated indicator values."""
+        summary: dict[str, Any] = {
+            "platform": self.platform,
+            "is_home": self.is_home,
+            "area_id": self.area_id,
+            "area_name": self.area_name,
+            "distance_m": self.distance_m,
+        }
+        return {k: v for k, v in summary.items() if v is not None}
+
 
 @dataclass
 class CompanionAppIndicators:
@@ -129,7 +173,7 @@ class CompanionAppIndicators:
 
 @dataclass
 class SyncedPersonProfile:
-    """Resolved Wi-Fi and Companion App trackers linked to an HA person.* entity."""
+    """Resolved Wi-Fi, BLE, and Companion App trackers linked to an HA person.* entity."""
 
     person_entity_id: str
     person_name: str
@@ -137,14 +181,19 @@ class SyncedPersonProfile:
     synced_macs: list[str] = field(default_factory=list)
     synced_hostnames: dict[str, str] = field(default_factory=dict)
     companion_app: CompanionAppIndicators | None = None
+    ble_tracker_entity_ids: list[str] = field(default_factory=list)
+    ble_room: BLERoomIndicators | None = None
+    non_wifisense_home: bool | None = None
 
     @property
     def has_wifi_or_companion(self) -> bool:
-        """Return True if the person has at least one Wi-Fi/router or Companion App tracker."""
+        """Return True if the person has at least one Wi-Fi, BLE, or Companion App tracker."""
         return bool(
             self.synced_macs
             or self.router_tracker_entity_ids
             or self.companion_app is not None
+            or self.ble_room is not None
+            or self.ble_tracker_entity_ids
         )
 
 
@@ -268,12 +317,20 @@ def extract_hostname_from_device_tracker(
 def _matches_suffix(
     unique_id: str, entity_id: str, suffixes: tuple[str, ...]
 ) -> bool:
-    """Check canonical unique_id suffix first (locale-independent), then entity_id suffix."""
-    uid_lower = (unique_id or "").lower()
-    eid_lower = (entity_id or "").lower()
-    return any(uid_lower.endswith(s) for s in suffixes) or any(
-        eid_lower.endswith(s) for s in suffixes
-    )
+    """Check canonical unique_id suffix first (locale-independent), then entity_id suffix.
+
+    Normalizes hyphens to underscores (iOS mobile_app uses UUID-prefixed hyphenated
+    unique_ids such as ``<uuid>-bssid`` or bare ``bssid``).
+    """
+    uid_norm = (unique_id or "").lower().replace("-", "_")
+    eid_norm = (entity_id or "").lower()
+    for suffix in suffixes:
+        bare = suffix.lstrip("_")
+        if uid_norm == bare or uid_norm.endswith(suffix):
+            return True
+        if eid_norm == bare or eid_norm.endswith(suffix):
+            return True
+    return False
 
 
 def _parse_bool_state(raw: str) -> bool | None:
@@ -458,6 +515,139 @@ def discover_companion_app_indicators(
     return indicators
 
 
+def _is_ble_tracker(hass: HomeAssistant, tracker_entity_id: str) -> str | None:
+    """Return BLE platform name if tracker belongs to Private BLE, Bermuda, iBeacon, or bluetooth_le."""
+    try:
+        from homeassistant.helpers import entity_registry as er
+
+        ent_reg = er.async_get(hass)
+        entry = ent_reg.async_get(tracker_entity_id)
+        if entry is not None and entry.platform in _BLE_TRACKER_PLATFORMS:
+            return entry.platform
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.debug(
+            "Error checking BLE platform for %s: %s", tracker_entity_id, exc
+        )
+
+    state = hass.states.get(tracker_entity_id)
+    if state is not None and state.attributes.get("source_type") == "bluetooth_le":
+        return "bluetooth_le"
+    return None
+
+
+def _resolve_area_by_name_or_id(
+    hass: HomeAssistant, raw_area: str
+) -> tuple[str | None, str | None]:
+    """Resolve an HA area ID or human-readable area name to (area_id, area_name)."""
+    cleaned = raw_area.strip()
+    if not cleaned or cleaned.lower() in _INVALID_AREA_STRINGS:
+        return (None, None)
+
+    try:
+        from homeassistant.helpers import area_registry as ar
+
+        area_reg = ar.async_get(hass)
+        area = area_reg.async_get_area(cleaned)
+        if area is not None:
+            return (area.id, area.name)
+
+        target_lower = cleaned.lower()
+        for candidate in area_reg.areas.values():
+            if candidate.name and candidate.name.strip().lower() == target_lower:
+                return (candidate.id, candidate.name)
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.debug("Failed to resolve HA area '%s': %s", raw_area, exc)
+
+    return (None, None)
+
+
+def discover_ble_room_indicators(
+    hass: HomeAssistant,
+    tracker_entity_id: str,
+) -> BLERoomIndicators | None:
+    """Discover room/area and distance sensors for a BLE tracker device."""
+    platform = _is_ble_tracker(hass, tracker_entity_id)
+    if not platform:
+        return None
+
+    from homeassistant.helpers import entity_registry as er
+
+    ent_reg = er.async_get(hass)
+    ent_entry = ent_reg.async_get(tracker_entity_id)
+    state = hass.states.get(tracker_entity_id)
+
+    is_home: bool | None = None
+    if state is not None and state.state not in ("unknown", "unavailable", ""):
+        if state.state == "home":
+            is_home = True
+        elif state.state == "not_home":
+            is_home = False
+
+    indicators = BLERoomIndicators(
+        tracker_entity_id=tracker_entity_id,
+        platform=platform,
+        is_home=is_home,
+    )
+
+    if not ent_entry or not ent_entry.device_id:
+        return indicators
+
+    try:
+        sibling_entries = er.async_entries_for_device(ent_reg, ent_entry.device_id)
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.debug(
+            "Failed to list BLE device entities for %s: %s", tracker_entity_id, exc
+        )
+        return indicators
+
+    for sib in sibling_entries:
+        if sib.entity_id == tracker_entity_id or sib.domain != "sensor":
+            continue
+        uid = sib.unique_id or ""
+        eid = sib.entity_id
+        sib_state = hass.states.get(eid)
+        raw_val = (
+            sib_state.state
+            if (
+                sib_state is not None
+                and sib_state.state not in ("unknown", "unavailable")
+            )
+            else None
+        )
+
+        matched = False
+        if _matches_suffix(uid, eid, ("_area", "_room")):
+            matched = True
+            if raw_val:
+                area_id, area_name = _resolve_area_by_name_or_id(hass, raw_val)
+                if area_id:
+                    indicators.area_id = area_id
+                    indicators.area_name = area_name
+        elif _matches_suffix(uid, eid, ("_distance", "_estimated_distance")):
+            matched = True
+            if raw_val:
+                try:
+                    dist_val = float(raw_val.strip())
+                    if dist_val >= 0.0:
+                        indicators.distance_m = round(dist_val, 2)
+                except ValueError:
+                    pass
+
+        if matched:
+            indicators.sensor_entity_ids.append(eid)
+
+    return indicators
+
+
+def _ble_preference_score(ind: BLERoomIndicators) -> tuple[int, int, int]:
+    """Score BLE room trackers when a person has multiple BLE devices."""
+    return (
+        int(ind.area_id is not None),
+        int(bool(ind.is_home)),
+        int(ind.distance_m is not None),
+    )
+
+
 def _companion_preference_score(ind: CompanionAppIndicators) -> tuple[int, int, int]:
     """Score Companion App trackers when a person has multiple mobile_app devices."""
     has_wifi = int(bool(ind.wifi_ip or ind.wifi_bssid or ind.wifi_ssid))
@@ -471,8 +661,9 @@ def discover_ha_person_profiles(
     *,
     excluded_persons: set[str] | None = None,
     include_companion: bool = True,
+    include_ble: bool = True,
 ) -> dict[str, SyncedPersonProfile]:
-    """Discover all HA person.* entities with Wi-Fi/router or Companion App trackers."""
+    """Discover all HA person.* entities with Wi-Fi/router, BLE, or Companion App trackers."""
     profiles: dict[str, SyncedPersonProfile] = {}
     if not hasattr(hass.states, "async_entity_ids"):
         return profiles
@@ -499,7 +690,11 @@ def discover_ha_person_profiles(
         synced_macs: list[str] = []
         synced_hostnames: dict[str, str] = {}
         seen_macs: set[str] = set()
+        ble_trackers: list[str] = []
         best_companion: CompanionAppIndicators | None = None
+        best_ble: BLERoomIndicators | None = None
+        saw_valid_non_ws_tracker = False
+        any_non_ws_home = False
 
         for raw_tid in raw_trackers:
             if not raw_tid or not isinstance(raw_tid, str):
@@ -510,6 +705,16 @@ def discover_ha_person_profiles(
             # Strictly exclude WiFiSense's own entities to prevent circular loops
             if is_wifisense_entity(hass, tid):
                 continue
+
+            t_state = hass.states.get(tid)
+            if t_state is not None and t_state.state not in (
+                "unknown",
+                "unavailable",
+                "",
+            ):
+                saw_valid_non_ws_tracker = True
+                if t_state.state == "home":
+                    any_non_ws_home = True
 
             if _is_mobile_app_tracker(hass, tid):
                 if include_companion:
@@ -522,8 +727,19 @@ def discover_ha_person_profiles(
                         best_companion = comp
                 continue
 
+            if _is_ble_tracker(hass, tid):
+                ble_trackers.append(tid)
+                if include_ble:
+                    ble_ind = discover_ble_room_indicators(hass, tid)
+                    if ble_ind is not None and (
+                        best_ble is None
+                        or _ble_preference_score(ble_ind)
+                        > _ble_preference_score(best_ble)
+                    ):
+                        best_ble = ble_ind
+                continue
+
             mac = extract_mac_from_device_tracker(hass, tid)
-            t_state = hass.states.get(tid)
             source_type = (
                 t_state.attributes.get("source_type") if t_state is not None else None
             )
@@ -536,6 +752,12 @@ def discover_ha_person_profiles(
                 if mac and hostname:
                     synced_hostnames[mac] = hostname
 
+        non_wifisense_home: bool | None = (
+            True
+            if any_non_ws_home
+            else (False if saw_valid_non_ws_tracker else None)
+        )
+
         profile = SyncedPersonProfile(
             person_entity_id=person_eid,
             person_name=str(person_name),
@@ -543,6 +765,9 @@ def discover_ha_person_profiles(
             synced_macs=synced_macs,
             synced_hostnames=synced_hostnames,
             companion_app=best_companion,
+            ble_tracker_entity_ids=ble_trackers,
+            ble_room=best_ble,
+            non_wifisense_home=non_wifisense_home,
         )
         if profile.has_wifi_or_companion:
             profiles[person_eid] = profile
@@ -560,8 +785,9 @@ def match_bssid_to_ap(
     Priority:
       1. Exact match in learned_bssid_map (if target AP still exists)
       2. Exact match in ap_stats
-      3. Unique near-MAC heuristic for multi-radio APs (bytes 2..5 identical,
-         last octet within ±16)
+      3. Known extra radio BSSIDs in APStats.extra["bssids"]
+      4. Unique near-MAC heuristic for multi-radio APs (bytes 2..6 identical,
+         or bytes 2..5 identical with last octet within ±16)
     """
     if not bssid:
         return None
@@ -576,8 +802,21 @@ def match_bssid_to_ap(
     if norm_bssid in ap_stats:
         return norm_bssid
 
-    # Multi-radio AP heuristic: octets 2..5 match (slice [3:14] = "bb:cc:dd:ee")
-    # and last octet is within ±16 of the AP's LAN MAC.
+    # Extra radio BSSIDs advertised by the AP (e.g. Deco bridge multi-interface devices)
+    for ap_mac, ap in ap_stats.items():
+        if not isinstance(ap.extra, dict):
+            continue
+        extra_bssids = ap.extra.get("bssids")
+        if not isinstance(extra_bssids, (list, tuple, set)):
+            continue
+        for cand_bssid in extra_bssids:
+            if RouterClient.normalize_mac(str(cand_bssid)) == norm_bssid:
+                return ap_mac
+
+    # Multi-radio AP heuristic:
+    # (a) octets 2..6 identical (only byte 0 LAA/virtual AP nibble differs)
+    # (b) octets 2..5 identical (slice [3:14] = "bb:cc:dd:ee") and last octet within ±16
+    bssid_tail = norm_bssid[3:]
     bssid_mid = norm_bssid[3:14]
     bssid_last = int(norm_bssid[-2:], 16)
     candidates: list[str] = []
@@ -585,7 +824,9 @@ def match_bssid_to_ap(
         norm_ap = RouterClient.normalize_mac(ap_mac)
         if not norm_ap:
             continue
-        if norm_ap[3:14] == bssid_mid:
+        if norm_ap[3:] == bssid_tail:
+            candidates.append(ap_mac)
+        elif norm_ap[3:14] == bssid_mid:
             ap_last = int(norm_ap[-2:], 16)
             if abs(bssid_last - ap_last) <= 16:
                 candidates.append(ap_mac)

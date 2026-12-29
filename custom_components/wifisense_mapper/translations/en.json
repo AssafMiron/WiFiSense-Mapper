@@ -69,6 +69,7 @@
         "data": {
           "auto_sync_ha_persons": "Auto-sync Home Assistant person entities",
           "use_companion_app_sensors": "Use HA Companion App (mobile_app) Wi-Fi & activity sensors",
+          "use_ble_trackers": "Use BLE / Private BLE Device / Bermuda room trackers",
           "allow_hostname_fallback": "Allow hostname fallback for rotated randomized MACs",
           "stale_mac_threshold_hours": "Stale MAC warning threshold (hours)",
           "excluded_persons": "Exclude person entities from auto-sync"
@@ -76,6 +77,7 @@
         "data_description": {
           "auto_sync_ha_persons": "Automatically discover and sync all Home Assistant person entities that have a Wi-Fi/router or Companion App tracker attached.",
           "use_companion_app_sensors": "Read Companion App Wi-Fi IP, BSSID, SSID, signal strength, activity, and charging sensors to recover rotated randomized MACs and prevent false Away states.",
+          "use_ble_trackers": "Use linked Home Assistant Private BLE Device, Bermuda, or iBeacon room and distance sensors for MAC-independent room tracking and home/away corroboration.",
           "allow_hostname_fallback": "Opt-in fallback: if a known MAC disappears and a new randomized MAC appears with the same device hostname, bind it automatically.",
           "stale_mac_threshold_hours": "Raise a Repair warning if a manually tagged MAC is unseen for this many hours while the linked person is home.",
           "excluded_persons": "Select any Home Assistant person entities you do not want WiFiSense to track automatically."

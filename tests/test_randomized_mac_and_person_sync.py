@@ -691,3 +691,482 @@ async def test_options_flow_person_tracking_and_diagnostics(
     assert saved["data"][CONF_ALLOW_HOSTNAME_FALLBACK] is True
     assert saved["data"][CONF_STALE_MAC_THRESHOLD_HOURS] == 12
     await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_ios_companion_app_hyphenated_unique_ids_and_bssid_direct(
+    hass: HomeAssistant,
+) -> None:
+    """iOS Companion App hyphenated unique_ids work without wifi_ip or wifi_rssi."""
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+    mobile_entry = MockConfigEntry(domain="mobile_app", entry_id="mob_ios")
+    mobile_entry.add_to_hass(hass)
+
+    dev = dev_reg.async_get_or_create(
+        config_entry_id=mobile_entry.entry_id,
+        identifiers={("mobile_app", "ios_iphone_15")},
+        name="Assaf iPhone",
+    )
+    tracker = ent_reg.async_get_or_create(
+        domain="device_tracker",
+        platform="mobile_app",
+        unique_id="1234abcd-tracker",
+        device_id=dev.id,
+        config_entry=mobile_entry,
+    )
+    hass.states.async_set(tracker.entity_id, "home", {"source_type": "gps"})
+
+    ios_sensors = [
+        ("sensor", "1234abcd-bssid", "b2:a7:b9:bb:32:32"),
+        ("sensor", "1234abcd-ssid", "unavailable"),
+        ("sensor", "1234abcd-activity", "Walking"),
+        ("sensor", "1234abcd-battery_state", "Charging"),
+    ]
+    for domain, uid, val in ios_sensors:
+        ent = ent_reg.async_get_or_create(
+            domain=domain,
+            platform="mobile_app",
+            unique_id=uid,
+            device_id=dev.id,
+            config_entry=mobile_entry,
+        )
+        hass.states.async_set(ent.entity_id, val)
+
+    hass.states.async_set(
+        "person.assaf_ios",
+        "home",
+        {"friendly_name": "Assaf iOS", "device_trackers": [tracker.entity_id]},
+    )
+
+    ws_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="ws_ios",
+        data={CONF_ROUTER_TYPE: ROUTER_TYPE_NONE},
+        options={CONF_AUTO_SYNC_HA_PERSONS: True, CONF_USE_COMPANION_APP: True},
+    )
+    ws_entry.add_to_hass(hass)
+
+    coord = WiFiSenseCoordinator(hass, ws_entry, router_client=None)
+    coord.grids["default"] = SpatialGrid("default")
+    coord.ap_stats = {
+        "b0:a7:b9:bb:32:30": APStats(
+            mac="b0:a7:b9:bb:32:30",
+            name="Office Deco",
+            area_id="office",
+            floor_id="default",
+        )
+    }
+    # Router has another device on a home SSID, but iPhone MAC isn't matched and SSID is unavailable
+    coord.router_clients = {
+        "00:11:22:33:44:55": ClientInfo(
+            mac="00:11:22:33:44:55",
+            ip="192.168.1.10",
+            ssid="HomeNet",
+            ap_mac="b0:a7:b9:bb:32:30",
+        )
+    }
+
+    await coord.async_initialize()
+    coord._update_person_localizations()
+
+    p_tracker = coord.localization_engine.trackers["person.assaf_ios"]
+    assert p_tracker.has_live_companion_wifi is True
+    assert p_tracker.latest_state.mac_resolution_source == "companion_direct"
+    assert p_tracker.latest_state.ap_mac == "b0:a7:b9:bb:32:30"
+    assert p_tracker.latest_state.activity == STATE_WALKING
+    assert p_tracker.latest_state.companion_indicators["is_charging"] is True
+
+
+@pytest.mark.asyncio
+async def test_ap_transition_match_uniqueness_and_startup_guard(
+    hass: HomeAssistant,
+) -> None:
+    """AP transition match adopts a single newly appeared LAA client, never startup or ambiguous ones."""
+    mobile_entry = MockConfigEntry(domain="mobile_app", entry_id="mob_ap_trans")
+    mobile_entry.add_to_hass(hass)
+    mobile_dt_id, _ = _setup_mobile_app_device(
+        hass,
+        mobile_entry,
+        device_name="iPhone Transition",
+        tracker_state="home",
+        wifi_ip=None,
+        wifi_bssid="b2:a7:b9:bb:32:32",
+        wifi_ssid="HomeNet",
+        wifi_rssi=None,
+    )
+    hass.states.async_set(
+        "person.trans",
+        "home",
+        {"friendly_name": "Trans", "device_trackers": [mobile_dt_id]},
+    )
+
+    ws_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="ws_trans",
+        data={CONF_ROUTER_TYPE: ROUTER_TYPE_NONE},
+        options={CONF_AUTO_SYNC_HA_PERSONS: True, CONF_USE_COMPANION_APP: True},
+    )
+    ws_entry.add_to_hass(hass)
+
+    coord = WiFiSenseCoordinator(hass, ws_entry, router_client=None)
+    coord.grids["default"] = SpatialGrid("default")
+    coord.ap_stats = {
+        "b0:a7:b9:bb:32:30": APStats(
+            mac="b0:a7:b9:bb:32:30",
+            name="Office Deco",
+            area_id="office",
+            floor_id="default",
+        )
+    }
+
+    # Initial poll: pre-existing LAA client must NOT be adopted (startup guard)
+    coord.router_clients = {
+        "2e:00:00:00:00:01": ClientInfo(
+            mac="2e:00:00:00:00:01",
+            ip="192.168.1.20",
+            ssid="HomeNet",
+            ap_mac="b0:a7:b9:bb:32:30",
+            rssi=-60,
+        )
+    }
+    await coord.async_initialize()
+    coord._update_person_localizations()
+    tracker = coord.localization_engine.trackers["person.trans"]
+    assert tracker.mac == ""
+    assert tracker.latest_state.mac_resolution_source == "companion_direct"
+
+    # Second poll: TWO newly appeared LAA clients on same AP -> ambiguous, do NOT guess
+    coord.router_clients = {
+        "2e:00:00:00:00:01": ClientInfo(
+            mac="2e:00:00:00:00:01",
+            ip="192.168.1.20",
+            ssid="HomeNet",
+            ap_mac="b0:a7:b9:bb:32:30",
+            rssi=-60,
+        ),
+        "6e:00:00:00:00:02": ClientInfo(
+            mac="6e:00:00:00:00:02",
+            ip="192.168.1.21",
+            ssid="HomeNet",
+            ap_mac="b0:a7:b9:bb:32:30",
+            rssi=-55,
+        ),
+        "ae:00:00:00:00:03": ClientInfo(
+            mac="ae:00:00:00:00:03",
+            ip="192.168.1.22",
+            ssid="HomeNet",
+            ap_mac="b0:a7:b9:bb:32:30",
+            rssi=-58,
+        ),
+    }
+    coord._update_person_localizations()
+    assert tracker.mac == ""
+    assert tracker.latest_state.mac_resolution_source == "companion_direct"
+
+    # Third poll: only ONE newly appeared LAA client remains -> adopted!
+    del coord.router_clients["ae:00:00:00:00:03"]
+    coord._update_person_localizations()
+    assert tracker.mac == "6e:00:00:00:00:02"
+    assert tracker.latest_state.mac_resolution_source == "ap_transition_match"
+    assert tracker.latest_state.is_randomized_mac is True
+
+
+@pytest.mark.asyncio
+async def test_match_bssid_extra_bssids_and_deco_bridge_harvesting(
+    hass: HomeAssistant,
+) -> None:
+    """Deco bridge harvests all MACs into APStats.extra['bssids'] and match_bssid_to_ap uses them."""
+    from custom_components.wifisense_mapper.clients.deco import DecoClient
+
+    dev_reg = dr.async_get(hass)
+    deco_entry = MockConfigEntry(domain="tplink_deco", entry_id="deco_multi_bssid")
+    deco_entry.add_to_hass(hass)
+    dev_reg.async_get_or_create(
+        config_entry_id=deco_entry.entry_id,
+        identifiers={("tplink_deco", "b4:a7:b9:11:22:39")},
+        connections={(dr.CONNECTION_NETWORK_MAC, "b0:a7:b9:11:22:30")},
+        name="Living Room Deco",
+        model="Deco XE75",
+    )
+
+    client = DecoClient(host="", username="", password="", hass=hass)
+    aps = client._get_ap_stats_from_ha_bridge()
+    assert len(aps) == 1
+    assert aps[0].mac == "b0:a7:b9:11:22:30"
+    assert "b4:a7:b9:11:22:39" in aps[0].extra["bssids"]
+
+    ap_map = {aps[0].mac: aps[0]}
+    assert match_bssid_to_ap("B4:A7:B9:11:22:39", ap_map, {}) == "b0:a7:b9:11:22:30"
+    # Byte-0 LAA/virtual AP nibble heuristic (octets 2..6 identical)
+    assert match_bssid_to_ap("b6:a7:b9:11:22:30", ap_map, {}) == "b0:a7:b9:11:22:30"
+
+
+@pytest.mark.asyncio
+async def test_person_sync_storage_round_trip(hass: HomeAssistant) -> None:
+    """Learned BSSID maps and per-person known MACs/hostnames survive HA storage round-trip."""
+    from custom_components.wifisense_mapper import (
+        _load_persisted_state,
+        _save_persisted_state,
+    )
+
+    ws_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="ws_persist",
+        data={CONF_ROUTER_TYPE: ROUTER_TYPE_NONE},
+        options={CONF_AUTO_SYNC_HA_PERSONS: True},
+    )
+    ws_entry.add_to_hass(hass)
+
+    coord1 = WiFiSenseCoordinator(hass, ws_entry, router_client=None)
+    coord1._learned_bssid_map["de:ad:be:ef:00:01"] = "b0:a7:b9:bb:32:30"
+    t1 = coord1.localization_engine.configure_person(
+        mac="8e:aa:bb:cc:dd:ee",
+        person_entity_id="person.persisted",
+        person_name="Persisted User",
+        tracker_key="person.persisted",
+    )
+    t1.known_hostnames.add("persisted-phone")
+    t1.mac_last_seen["8e:aa:bb:cc:dd:ee"] = 1700000000.0
+    await _save_persisted_state(hass, ws_entry, coord1)
+
+    hass.states.async_set(
+        "person.persisted",
+        "home",
+        {"friendly_name": "Persisted User", "device_trackers": []},
+    )
+    ent_reg = er.async_get(hass)
+    mob_entry = MockConfigEntry(domain="mobile_app", entry_id="mob_persist")
+    mob_entry.add_to_hass(hass)
+    mob_dt_id, _ = _setup_mobile_app_device(hass, mob_entry, device_name="Persist Phone")
+    hass.states.async_set(
+        "person.persisted",
+        "home",
+        {"friendly_name": "Persisted User", "device_trackers": [mob_dt_id]},
+    )
+
+    coord2 = WiFiSenseCoordinator(hass, ws_entry, router_client=None)
+    await _load_persisted_state(hass, ws_entry, coord2)
+    await coord2.async_initialize()
+
+    assert coord2._learned_bssid_map["de:ad:be:ef:00:01"] == "b0:a7:b9:bb:32:30"
+    t2 = coord2.localization_engine.trackers["person.persisted"]
+    assert "8e:aa:bb:cc:dd:ee" in t2.known_macs
+    assert "persisted-phone" in t2.known_hostnames
+    assert t2.mac_last_seen["8e:aa:bb:cc:dd:ee"] == 1700000000.0
+    assert ent_reg.async_get(mob_dt_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_ble_private_ble_bermuda_fusion_and_availability(
+    hass: HomeAssistant,
+) -> None:
+    """Private BLE / Bermuda room & distance sensors provide MAC-independent room tracking."""
+    from homeassistant.helpers import area_registry as ar
+
+    area_reg = ar.async_get(hass)
+    office = area_reg.async_get_or_create("Office")
+
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+    ble_entry = MockConfigEntry(domain="bermuda", entry_id="bermuda_e")
+    ble_entry.add_to_hass(hass)
+    ble_dev = dev_reg.async_get_or_create(
+        config_entry_id=ble_entry.entry_id,
+        identifiers={("bermuda", "irk_alice_watch")},
+        name="Alice Watch",
+    )
+    ble_dt = ent_reg.async_get_or_create(
+        domain="device_tracker",
+        platform="private_ble_device",
+        unique_id="alice_watch_tracker",
+        device_id=ble_dev.id,
+        config_entry=ble_entry,
+    )
+    area_sensor = ent_reg.async_get_or_create(
+        domain="sensor",
+        platform="bermuda",
+        unique_id="alice_watch_area",
+        device_id=ble_dev.id,
+        config_entry=ble_entry,
+    )
+    dist_sensor = ent_reg.async_get_or_create(
+        domain="sensor",
+        platform="bermuda",
+        unique_id="alice_watch_distance",
+        device_id=ble_dev.id,
+        config_entry=ble_entry,
+    )
+    hass.states.async_set(
+        ble_dt.entity_id, "home", {"source_type": "bluetooth_le"}
+    )
+    hass.states.async_set(area_sensor.entity_id, "Office")
+    hass.states.async_set(dist_sensor.entity_id, "1.8")
+
+    hass.states.async_set(
+        "person.alice_ble",
+        "home",
+        {"friendly_name": "Alice BLE", "device_trackers": [ble_dt.entity_id]},
+    )
+
+    ws_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="ws_ble",
+        data={CONF_ROUTER_TYPE: ROUTER_TYPE_NONE},
+        options={CONF_AUTO_SYNC_HA_PERSONS: True, CONF_FAST_EVENT_PUSH: True},
+    )
+    ws_entry.add_to_hass(hass)
+
+    coord = WiFiSenseCoordinator(hass, ws_entry, router_client=None)
+    coord.grids["default"] = SpatialGrid("default")
+    await coord.async_initialize()
+    coord.async_setup_event_listeners()
+    coord._update_person_localizations()
+    coord.data = coord._current_data()
+
+    tracker = coord.localization_engine.trackers["person.alice_ble"]
+    assert tracker.has_live_ble_room is True
+    assert tracker.latest_state.ble_room_linked is True
+    assert tracker.latest_state.mac_resolution_source == "ble_room_sensor"
+    assert tracker.latest_state.area_id == office.id
+    assert tracker.latest_state.area_name == "Office"
+    assert tracker.latest_state.distance_m == 1.8
+
+    # Stay available even if router goes down
+    coord.router_client = MagicMock()
+    coord.router_available = False
+    dev_info = DeviceInfo(identifiers={(DOMAIN, "test_ble")})
+    loc_sensor = WifiSensePersonLocationSensor(
+        coord, ws_entry, "person.alice_ble", "Alice BLE", dev_info
+    )
+    dt_entity = WifiSenseDeviceTracker(coord, ws_entry, "person.alice_ble", dev_info)
+    assert loc_sensor.available is True
+    assert dt_entity.available is True
+    assert dt_entity.is_connected is True
+    assert dt_entity.extra_state_attributes["ble_room_linked"] is True
+    assert dt_entity.extra_state_attributes["ble_indicators"]["area_name"] == "Office"
+
+    coord.async_unload_listeners()
+
+
+@pytest.mark.asyncio
+async def test_loop_safe_non_wifisense_home_authority(hass: HomeAssistant) -> None:
+    """non_wifisense_home ignores WiFiSense trackers, holds home on standby, and sets Away promptly."""
+    ent_reg = er.async_get(hass)
+    gps_entry = MockConfigEntry(domain="gpslogger", entry_id="gps_e")
+    gps_entry.add_to_hass(hass)
+    gps_dt = ent_reg.async_get_or_create(
+        domain="device_tracker",
+        platform="gpslogger",
+        unique_id="bob_gps",
+        config_entry=gps_entry,
+    )
+    ws_dt = ent_reg.async_get_or_create(
+        domain="device_tracker",
+        platform=DOMAIN,
+        unique_id="ws_tracker_person.bob_ha",
+    )
+    hass.states.async_set(gps_dt.entity_id, "home", {"source_type": "gps"})
+    hass.states.async_set(ws_dt.entity_id, "not_home")
+    hass.states.async_set(
+        "person.bob_ha",
+        "home",
+        {"friendly_name": "Bob HA", "device_trackers": [gps_dt.entity_id, ws_dt.entity_id]},
+    )
+
+    # Person with only non-WiFiSense BLE tracker: home holds after STANDBY_MAX_AGE_S
+    tracker = PersonTracker(
+        mac="d4:5d:64:11:22:99",
+        person_entity_id="person.bob_ha",
+        person_name="Bob HA",
+    )
+    tracker.latest_state.last_seen_ts = time.time() - (STANDBY_MAX_AGE_S + 120)
+    st_home = tracker.update(
+        ap_mac=None,
+        rssi=None,
+        floor_id="default",
+        floor_name="Ground Floor",
+        area_id=None,
+        area_name="Home",
+        ap_pos_m=None,
+        grid_width_m=10.0,
+        grid_height_m=10.0,
+        is_connected=False,
+        ha_person_is_home=True,
+        now_ts=time.time(),
+    )
+    assert st_home.activity == STATE_STATIONARY
+    assert st_home.confidence == 0.25
+
+    # Non-WiFiSense trackers say not_home -> immediate Away
+    st_away = tracker.update(
+        ap_mac=None,
+        rssi=None,
+        floor_id="default",
+        floor_name="Ground Floor",
+        area_id=None,
+        area_name="Home",
+        ap_pos_m=None,
+        grid_width_m=10.0,
+        grid_height_m=10.0,
+        is_connected=False,
+        ha_person_is_home=False,
+        now_ts=time.time(),
+    )
+    assert st_away.activity == STATE_AWAY
+    assert st_away.confidence == 0.0
+
+
+@pytest.mark.asyncio
+async def test_stable_laa_no_warning_and_calm_options_note(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Stable randomized MAC logs at debug (not warning) and shows calm informational note in UI."""
+    import logging
+
+    ws_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="ws_calm",
+        data={CONF_ROUTER_TYPE: ROUTER_TYPE_NONE},
+        options={},
+    )
+    ws_entry.add_to_hass(hass)
+
+    coord = WiFiSenseCoordinator(hass, ws_entry, router_client=None)
+    coord.router_clients = {
+        "8e:11:22:33:44:55": ClientInfo(
+            mac="8e:11:22:33:44:55", ip="192.168.1.55", rssi=-55
+        )
+    }
+    tracker = coord.localization_engine.configure_person(
+        mac="8e:11:22:33:44:55",
+        person_entity_id="person.calm",
+        person_name="Calm",
+        tracker_key="person.calm",
+    )
+    tracker.set_active_mac(
+        "8e:11:22:33:44:55", source="ha_person_sync", is_randomized=True
+    )
+
+    with caplog.at_level(logging.WARNING, logger="custom_components.wifisense_mapper"):
+        coord._warn_if_randomized_mac("8e:11:22:33:44:55", "Calm", "person.calm")
+    assert not any("8e:11:22:33:44:55" in r.message for r in caplog.records)
+
+    hass.data.setdefault(DOMAIN, {})[ws_entry.entry_id] = {"coordinator": coord}
+    opt = await hass.config_entries.options.async_init(ws_entry.entry_id)
+    form = await hass.config_entries.options.async_configure(
+        opt["flow_id"], {"next_step_id": "person_tracking"}
+    )
+    note = form["description_placeholders"]["randomized_warning"]
+    assert "ℹ️" in note
+    assert "⚠️" not in note
+
+
+def test_strings_and_en_json_parity() -> None:
+    """strings.json and translations/en.json must remain byte-for-byte identical."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent / "custom_components" / "wifisense_mapper"
+    assert (root / "strings.json").read_text(encoding="utf-8") == (
+        root / "translations" / "en.json"
+    ).read_text(encoding="utf-8")

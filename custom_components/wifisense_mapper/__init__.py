@@ -43,6 +43,7 @@ from .const import (
     STORAGE_KEY_BASELINES,
     STORAGE_KEY_CALIBRATION,
     STORAGE_KEY_GRIDS,
+    STORAGE_KEY_PERSON_SYNC,
     STORAGE_VERSION,
 )
 from .coordinator import WiFiSenseCoordinator
@@ -248,6 +249,9 @@ def _build_stores(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Store]:
         "calibration": Store(
             hass, STORAGE_VERSION, f"{STORAGE_KEY_CALIBRATION}.{entry.entry_id}"
         ),
+        "person_sync": Store(
+            hass, STORAGE_VERSION, f"{STORAGE_KEY_PERSON_SYNC}.{entry.entry_id}"
+        ),
     }
 
 
@@ -256,7 +260,7 @@ async def _load_persisted_state(
     entry: ConfigEntry,
     coordinator: WiFiSenseCoordinator,
 ) -> None:
-    """Load grids, baselines, and calibration from HA storage."""
+    """Load grids, baselines, calibration, and person sync state from HA storage."""
     stores = _build_stores(hass, entry)
 
     grid_data = await stores["grids"].async_load() or {}
@@ -292,11 +296,22 @@ async def _load_persisted_state(
                 exc,
             )
 
+    person_sync_data = await stores["person_sync"].async_load() or {}
+    if person_sync_data:
+        try:
+            coordinator.restore_person_sync_state(person_sync_data)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning(
+                "Failed to restore person sync state (%s); starting fresh",
+                exc,
+            )
+
     _LOGGER.debug(
-        "Loaded state: %d grids, %d baselines, %d calibrations",
+        "Loaded state: %d grids, %d baselines, %d calibrations, %d learned BSSIDs",
         len(coordinator.grids),
         len(coordinator.baselines),
         len(coordinator.aligners),
+        len(coordinator._learned_bssid_map),
     )
 
 
@@ -305,13 +320,14 @@ async def _save_persisted_state(
     entry: ConfigEntry,
     coordinator: WiFiSenseCoordinator,
 ) -> None:
-    """Persist grids, baselines, and calibration to HA storage."""
+    """Persist grids, baselines, calibration, and person sync state to HA storage."""
     stores = _build_stores(hass, entry)
 
     payloads = {
         "grids": {fid: grid.to_dict() for fid, grid in coordinator.grids.items()},
         "baselines": {fid: bl.to_dict() for fid, bl in coordinator.baselines.items()},
         "calibration": {fid: al.to_dict() for fid, al in coordinator.aligners.items()},
+        "person_sync": coordinator.export_person_sync_state(),
     }
     for key, payload in payloads.items():
         try:

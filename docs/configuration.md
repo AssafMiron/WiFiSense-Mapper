@@ -105,12 +105,15 @@ WiFiSense automatically syncs Home Assistant `person.*` entities that have a Wi-
 | Setting | Parameter | Default | Description |
 |---|---|---|---|
 | **Auto-sync HA Persons** | `auto_sync_ha_persons` | `true` | Automatically discover and track all HA `person.*` entities with Wi-Fi or Companion App trackers, picking up phone swaps live without losing entity history. |
-| **Use Companion App Sensors** | `use_companion_app_sensors` | `true` | Read `mobile_app` Wi-Fi IP, BSSID, SSID, RSSI, frequency, activity, and charging sensors to recover rotated randomized MACs, provide AP/RSSI fallback, and prevent false `Away` states. |
+| **Use Companion App Sensors** | `use_companion_app_sensors` | `true` | Read `mobile_app` Wi-Fi BSSID, SSID (iOS & Android), IP, RSSI, frequency, activity, and charging sensors to recover rotated randomized MACs (via LAN IP or AP transition correlation), provide direct AP/RSSI fallback, and prevent false `Away` states. |
+| **Use BLE / Bermuda Trackers** | `use_ble_trackers` | `true` | Use linked Home Assistant `private_ble_device`, `bermuda`, or `ibeacon` room and distance sensors for MAC-independent room tracking and home/away corroboration. |
 | **Allow Hostname Fallback** | `allow_hostname_fallback` | `false` | Opt-in fallback matching a newly rotated randomized MAC to a person when it reports the same known hostname. |
-| **Stale MAC Threshold** | `stale_mac_threshold_hours` | `24h` | Hours before an unseen manual `person_tags` MAC triggers a `stale_person_mac` Repair warning while the linked person is home. |
+| **Stale MAC Threshold** | `stale_mac_threshold_hours` | `24h` | Hours before an unseen manual `person_tags` or unbacked synced MAC triggers a `stale_person_mac` Repair warning while the linked person is home. |
 | **Excluded Persons** | `excluded_persons` | `[]` | Select HA `person.*` entities to exclude from automatic syncing. |
 
-* Manual client → person mappings remain available below these settings and display a `⚠️ [Randomized MAC]` warning badge for locally administered MAC addresses.
+* Learned AP radio BSSID mappings (`wifi_bssid → ap_mac`) and per-person `known_macs` are persisted across restarts in Home Assistant storage (`wifisense_mapper.person_sync`).
+* Fixed per-SSID private (randomized) MACs remain stable and work normally — WiFiSense shows an informational `ℹ️` note rather than a warning unless a tracked MAC actually becomes stale or rotates without live Companion App / BLE coverage.
+* Manual client → person mappings remain available below these settings and display a `⚠️ [Randomized MAC]` badge in client dropdowns for locally administered MAC addresses.
 * Creates unified tracking entities under each Person:
   * `sensor.{person}_location` (Room location, "Away", or transition direction)
   * `sensor.{person}_activity` (`Stationary / Sitting`, `Walking / Moving`, `Room Transitioning`, `Away`)

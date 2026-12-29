@@ -224,6 +224,8 @@ class PersonTrackingState:
     synced_device_trackers: list[str] = field(default_factory=list)
     companion_app_linked: bool = False
     companion_indicators: dict[str, Any] = field(default_factory=dict)
+    ble_room_linked: bool = False
+    ble_indicators: dict[str, Any] = field(default_factory=dict)
 
     @property
     def current_area_id(self) -> str | None:
@@ -269,6 +271,8 @@ class PersonTrackingState:
             "synced_device_trackers": list(self.synced_device_trackers),
             "companion_app_linked": self.companion_app_linked,
             "companion_indicators": dict(self.companion_indicators),
+            "ble_room_linked": self.ble_room_linked,
+            "ble_indicators": dict(self.ble_indicators),
         }
 
 
@@ -304,6 +308,7 @@ class PersonTracker:
         self.known_hostnames: set[str] = set()
         self.mac_last_seen: dict[str, float] = {}
         self.has_live_companion_wifi: bool = False
+        self.has_live_ble_room: bool = False
 
         self.current_floor: str = "default"
         self.current_area_id: str | None = None
@@ -372,13 +377,18 @@ class PersonTracker:
         companion_on_home_wifi: bool = False,
         companion_activity: str | None = None,
         companion_is_charging: bool | None = None,
+        ha_person_is_home: bool | None = None,
+        ble_distance_m: float | None = None,
+        has_live_area_sensor: bool = False,
         now_ts: float | None = None,
     ) -> PersonTrackingState:
         """Update tracker with fresh telemetry."""
         now = now_ts if now_ts is not None else time.time()
 
         # Check if device is completely offline/disconnected or in standby
-        if (not is_connected) or (ap_mac is None and rssi is None):
+        if (not is_connected) or (
+            ap_mac is None and rssi is None and not has_live_area_sensor
+        ):
             # Device not reporting / away or asleep
             if (
                 area_name
@@ -391,8 +401,18 @@ class PersonTracker:
                 self.latest_state.floor_id = floor_id
                 self.latest_state.floor_name = floor_name
 
-            # Companion App says away and not on home Wi-Fi -> immediate Away
-            if companion_is_home is False and not companion_on_home_wifi:
+            confirmed_away = (
+                companion_is_home is False and ha_person_is_home is not True
+            ) or (ha_person_is_home is False and companion_is_home is not True)
+            confirmed_home = bool(
+                companion_on_home_wifi
+                or companion_is_home is True
+                or companion_is_charging is True
+                or ha_person_is_home is True
+            )
+
+            # Companion App / HA non-WiFiSense trackers confirm Away off home Wi-Fi -> immediate Away
+            if confirmed_away and not companion_on_home_wifi:
                 self.latest_state.activity = STATE_AWAY
                 self.latest_state.confidence = 0.0
                 self.latest_state.distance_m = None
@@ -400,12 +420,8 @@ class PersonTracker:
 
             age = now - self.latest_state.last_seen_ts
             if age > STANDBY_MAX_AGE_S:
-                # Prevent false Away during deep sleep if Companion App confirms home/Wi-Fi/charging
-                if (
-                    companion_on_home_wifi
-                    or companion_is_home is True
-                    or companion_is_charging is True
-                ):
+                # Prevent false Away during deep sleep if Companion/HA/charging confirms home
+                if confirmed_home:
                     self.latest_state.activity = STATE_STATIONARY
                     self.latest_state.confidence = 0.25
                 else:
@@ -457,6 +473,14 @@ class PersonTracker:
                         0.35 * dist + 0.65 * self.smoothed_distance, 1
                     )
                 self.latest_state.distance_m = self.smoothed_distance
+        elif ble_distance_m is not None:
+            if self.smoothed_distance is None:
+                self.smoothed_distance = round(ble_distance_m, 1)
+            else:
+                self.smoothed_distance = round(
+                    0.35 * ble_distance_m + 0.65 * self.smoothed_distance, 1
+                )
+            self.latest_state.distance_m = self.smoothed_distance
         if ap_distances:
             self.latest_state.distances_to_aps = dict(ap_distances)
 

@@ -919,19 +919,24 @@ class DecoClient(RouterClient):
                 continue
 
             dev_mac = ""
+            extra_bssids: list[str] = []
+            seen_dev_macs: set[str] = set()
             for conn in dev.connections:
                 if len(conn) >= 2:
                     norm = self.normalize_mac(str(conn[1]))
-                    if norm:
-                        dev_mac = norm
-                        break
-            if not dev_mac:
-                for ident in dev.identifiers:
-                    if len(ident) >= 2:
-                        norm = self.normalize_mac(str(ident[1]))
-                        if norm:
+                    if norm and norm not in seen_dev_macs:
+                        seen_dev_macs.add(norm)
+                        extra_bssids.append(norm)
+                        if not dev_mac:
                             dev_mac = norm
-                            break
+            for ident in dev.identifiers:
+                if len(ident) >= 2:
+                    norm = self.normalize_mac(str(ident[1]))
+                    if norm and norm not in seen_dev_macs:
+                        seen_dev_macs.add(norm)
+                        extra_bssids.append(norm)
+                        if not dev_mac:
+                            dev_mac = norm
 
             if not dev_mac or dev_mac in seen_macs:
                 continue
@@ -960,6 +965,7 @@ class DecoClient(RouterClient):
                         "model": dev.model,
                         "sw_version": dev.sw_version,
                         "hw_version": dev.hw_version,
+                        "bssids": extra_bssids,
                     },
                 )
             )

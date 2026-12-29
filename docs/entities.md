@@ -131,10 +131,12 @@ Person sensors (`Location`, `Activity`, `Distance`) and `WifiSenseDeviceTracker`
 - `mac`: Currently active resolved MAC address.
 - `known_macs`: All static, synced, and recovered MAC addresses linked to this person.
 - `is_randomized_mac`: `true` if the active MAC has the IEEE 802 locally administered unicast bit set (second hex digit `2`, `6`, `a`, or `e`).
-- `mac_resolution_source`: How the active device was matched (`ha_person_sync`, `manual_tag`, `companion_ip_match`, `hostname_fallback`, or `companion_direct`).
+- `mac_resolution_source`: How the active device was matched (`ha_person_sync`, `manual_tag`, `companion_ip_match`, `ap_transition_match`, `hostname_fallback`, `companion_direct`, or `ble_room_sensor`).
 - `synced_device_trackers`: Attached non-WiFiSense HA `device_tracker.*` entities.
 - `companion_app_linked`: `true` if an HA Companion App (`mobile_app`) tracker is linked.
 - `companion_indicators`: Snapshot of active Companion App sensor values (`state`, `wifi_ssid`, `wifi_bssid`, `wifi_ip`, `wifi_rssi`, `wifi_band`, `detected_activity`, `is_charging`, `is_interactive`).
+- `ble_room_linked`: `true` if a `private_ble_device`, `bermuda`, or `ibeacon` tracker is linked.
+- `ble_indicators`: Snapshot of active BLE room/distance sensor values (`platform`, `is_home`, `area_id`, `area_name`, `distance_m`).
 
 > [!NOTE]
 > Device tracking operates at **room-level** granularity (AP proximity), not GPS accuracy. Devices in deep sleep may report stale locations until active WiFi traffic resumes. Trackers for untagged devices are kept disabled by default to avoid entity explosion on large home networks.
