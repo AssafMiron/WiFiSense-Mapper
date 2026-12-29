@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.4.0] - 2026-12-29
+
+### Added
+- **Home Assistant Assist LLM & MCP Server API (PR #22)**:
+  - Added `llm.py` (`homeassistant.helpers.llm`) registering the `WiFiSense Mapper` LLM API (`id="wifisense_mapper"`) wrapping the four coordinator query builders (`get_floor_snapshot`, `get_person_locations`, `get_coverage_report`, `get_rf_sensing_status`) so HA Assist conversation agents and Home Assistant's built-in MCP Server get structured indoor location, floor snapshot, mesh coverage, and RF sensing tools out of the box.
+  - Added the HA 2026+ Assist platform hook (`async_get_tools`) contributing domain-prefixed tools (`wifisense_mapper__*`) and dynamic available `floor_id` context automatically to the default Assist API without warning logs.
+  - Used portable `vol.Schema` definitions with plain `str`/`bool` types for clean OpenAPI serialization across both `probatio.to_openapi` (HA 2026+) and `voluptuous_openapi` (HA 2024–2025), and wired clean multi-entry register/unregister lifecycle in `__init__.py`.
+- **Structured Query Actions & WebSocket API (PR #21)**:
+  - Added `SupportsResponse.ONLY` query actions (`wifisense_mapper.get_floor_snapshot`, `wifisense_mapper.get_person_locations`, `wifisense_mapper.get_coverage_report`, `wifisense_mapper.get_rf_sensing_status`) backed by reusable coordinator query builders.
+  - Upgraded `wifisense_mapper.export_map` to `SupportsResponse.OPTIONAL` with `save_to_www`, `include_base64`, and `entry_id` options while preserving backward-compatible fire-and-forget `/config/www/` exports.
+  - Added native Home Assistant WebSocket API commands (`wifisense_mapper/get_floor_snapshot`, `wifisense_mapper/subscribe_floor` with immediate initial snapshot and live push on every coordinator update, `wifisense_mapper/get_person_locations`, `wifisense_mapper/get_coverage_report`, `wifisense_mapper/get_rf_sensing_status`) and added `websocket_api` to `manifest.json` dependencies.
+  - Updated `services.yaml`, `docs/configuration.md`, and added `tests/test_services_and_websocket.py`.
+- **MAC-Independent Person Tracking (PR #20)**:
+  - Persisted learned AP radio BSSID mappings (`wifi_bssid → ap_mac`) and per-person `known_macs` across restarts in Home Assistant storage (`wifisense_mapper.person_sync`).
+  - Strengthened iOS & Android Companion App support with `wifi_bssid` and `wifi_ssid` handling alongside Deco BSSID lookups and enriched diagnostics.
+  - Fused Home Assistant `person.*` home/away authority with Private BLE Device, Bermuda, and iBeacon room/distance sensors (`use_ble_trackers`, default `true`), exposing `ble_room_linked` and `ble_indicators` entity attributes and diagnostics.
+  - Added automatic AP transition MAC recovery (`ap_transition_match`) when a rotated randomized MAC joins the AP reported by `wifi_bssid`.
+
+### Fixed
+- **CI Test Teardown for WebSocket Suite (PR #21)**:
+  - Upgraded `.github/workflows/validate.yml` (`lint`, `typecheck`, `test`) to Python 3.14 so CI tests run against current Home Assistant 2026 and `pytest-homeassistant-custom-component` (which handles `pycares`'s `_run_safe_shutdown_loop` daemon thread in `verify_cleanup`).
+  - Explicitly closed the WebSocket test client and drained tasks in `tests/test_services_and_websocket.py`, and added `not_found` coverage across all WebSocket commands.
+
+### Improved
+- **Calmer Randomized / LAA MAC Notices (PR #20)**:
+  - Fixed per-SSID private (randomized) MACs now show calm informational notices instead of warning logs unless a tracked MAC actually becomes stale or rotates without live Companion App / BLE coverage.
+  - Updated `docs/configuration.md`, `docs/entities.md`, `docs/troubleshooting.md`, and expanded `tests/test_randomized_mac_and_person_sync.py`.
+
+---
+
 ## [0.3.1] - 2026-12-27
 
 ### Added

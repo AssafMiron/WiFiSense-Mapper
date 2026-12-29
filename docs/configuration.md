@@ -270,3 +270,24 @@ const unsub = await hass.connection.subscribeMessage(
   { type: "wifisense_mapper/subscribe_floor", floor_id: "ground_floor" }
 );
 ```
+
+---
+
+## 6. Assist LLM & MCP Server Integration
+
+WiFiSense Mapper registers a thin `homeassistant.helpers.llm` API (**WiFiSense Mapper**, ID `wifisense_mapper`) backed by the same coordinator query builders as the structured services and WebSocket API.
+
+### Enabling Tools
+- **HA Assist Conversation Agents & Built-in MCP Server (HA 2024.7+)**: Select **WiFiSense Mapper** under the LLM API selector of your conversation agent or Home Assistant's built-in **Model Context Protocol Server** (`mcp_server`) integration.
+- **Default Assist API (HA 2026+)**: Home Assistant automatically discovers `llm.py` and invokes `async_get_tools`, contributing domain-prefixed tools (`wifisense_mapper__*`) directly to the default Assist API with available `floor_id`s in the prompt context.
+
+### Exposed Tools
+
+| Tool | Optional Parameters | Example Questions |
+|---|---|---|
+| `get_floor_snapshot` | `floor_id`, `include_grid`, `entry_id` | *"Give me a summary of the ground floor layout, APs, and who is on it."* |
+| `get_person_locations` | `person_entity_id`, `area_id`, `home_only`, `entry_id` | *"Where is Alice right now?"*, *"Who is in the living room?"* |
+| `get_coverage_report` | `entry_id` | *"Which rooms have weak Wi-Fi coverage or unassigned APs?"* |
+| `get_rf_sensing_status` | `area_id`, `entry_id` | *"Is there any unidentified RF motion in the house?"* |
+
+> **Tip**: `include_grid` defaults to `false` to avoid sending large sparse cell arrays to LLMs unless raw grid data is explicitly requested.

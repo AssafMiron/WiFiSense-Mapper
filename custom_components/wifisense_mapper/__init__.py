@@ -102,6 +102,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Register WebSocket API commands (once per Home Assistant instance)
     async_register_websocket_commands(hass)
 
+    # Register LLM API for HA Assist and MCP Server (once per Home Assistant instance)
+    try:
+        from .llm import async_register_llm_api
+
+        async_register_llm_api(hass)
+    except ImportError as exc:
+        _LOGGER.debug("Skipping LLM API registration: %s", exc)
+
     # Register services (once, even with multiple entries)
     if not hass.services.has_service(DOMAIN, SERVICE_START_SCAN):
         _register_services(hass)
@@ -145,8 +153,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unloaded:
         hass.data[DOMAIN].pop(entry.entry_id)
 
-    # Remove services if no entries remain
+    # Remove services and unregister LLM API if no entries remain
     if not hass.data[DOMAIN]:
+        try:
+            from .llm import async_unregister_llm_api
+
+            async_unregister_llm_api(hass)
+        except ImportError as exc:
+            _LOGGER.debug("Skipping LLM API unregistration: %s", exc)
         for service in [
             SERVICE_START_SCAN,
             SERVICE_STOP_SCAN,

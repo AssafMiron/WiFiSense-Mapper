@@ -427,6 +427,25 @@ async def test_websocket_commands_and_floor_subscription(
     unsub_res = await client.receive_json()
     assert unsub_res["success"] is True
 
+    # Unknown entry_id returns not_found across all WS commands
+    for req_id, cmd in enumerate(
+        (
+            f"{DOMAIN}/get_floor_snapshot",
+            f"{DOMAIN}/subscribe_floor",
+            f"{DOMAIN}/get_person_locations",
+            f"{DOMAIN}/get_coverage_report",
+            f"{DOMAIN}/get_rf_sensing_status",
+        ),
+        start=8,
+    ):
+        await client.send_json({"id": req_id, "type": cmd, "entry_id": "bad_entry"})
+        bad_res = await client.receive_json()
+        assert bad_res["success"] is False
+        assert bad_res["error"]["code"] == "not_found"
+
+    await client.close()
+    await hass.async_block_till_done()
+
     with patch.object(
         hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)
     ):
