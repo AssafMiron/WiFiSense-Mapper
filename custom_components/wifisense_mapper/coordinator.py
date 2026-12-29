@@ -83,6 +83,7 @@ from .const import (
     LAYER_RF_LINKS,
     LAYER_SIGNAL,
     LAYER_VARIANCE,
+    STATE_AWAY,
 )
 from .csi_discovery import CSINodeInfo, discover_csi_nodes
 from .engine.baseline import BaselineLearner
@@ -2261,6 +2262,408 @@ class WiFiSenseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "rf_crosscheck": self.rf_crosscheck_results,
             "router_available": self.router_available,
             "router_last_error": self.router_last_error,
+        }
+
+    # ─── Structured Query / Snapshot Builders (SupportsResponse & WS API) ─────
+
+    def _compute_ap_avg_rssi(self, ap_mac: str) -> float | None:
+        """Compute average RSSI (dBm) across router clients connected to an AP."""
+        norm_mac = ap_mac.lower()
+        values = [
+            float(c.rssi)
+            for c in self.router_clients.values()
+            if c.ap_mac and c.ap_mac.lower() == norm_mac and c.rssi is not None
+        ]
+        if not values:
+            return None
+        return round(sum(values) / len(values), 1)
+
+    def get_floor_snapshot(
+        self,
+        floor_id: str | None = None,
+        *,
+        include_grid: bool = False,
+    ) -> dict[str, Any]:
+        """Return a JSON-serializable 2D snapshot for a floor.
+
+        Raises ``KeyError`` if the requested floor (or any floor) does not exist.
+        """
+        from .registry_helpers import get_area_name_from_id, get_floor_name_from_id
+
+        if floor_id is not None:
+            if floor_id not in self.grids:
+                raise KeyError(f"Unknown floor_id: {floor_id}")
+            target_floor = floor_id
+        else:
+            target_floor = next(iter(self.grids), "")
+            if not target_floor:
+                raise KeyError("No floors available")
+
+        grid = self.grids[target_floor]
+        width_m = max(1.0, float(grid.width_m))
+        height_m = max(1.0, float(grid.height_m))
+        floor_name = get_floor_name_from_id(self.hass, target_floor)
+        available_floors = [
+            {
+                "floor_id": fid,
+                "floor_name": get_floor_name_from_id(self.hass, fid),
+            }
+            for fid in sorted(self.grids.keys())
+        ]
+
+        # Access points on this floor
+        aps: list[dict[str, Any]] = []
+        ap_positions_pct: dict[str, tuple[float, float]] = {}
+        for ap in self.ap_stats.values():
+            ap_floor = ap.floor_id or "default"
+            if ap_floor != target_floor and not (
+                target_floor == "default" and ap.floor_id is None
+            ):
+                continue
+            pos_m = grid.get_ap_position_m(ap.mac)
+            marker = grid.ap_markers.get(ap.mac.lower())
+            x_m: float | None = None
+            y_m: float | None = None
+            x_pct: float | None = None
+            y_pct: float | None = None
+            if pos_m is not None:
+                x_m, y_m = round(float(pos_m[0]), 2), round(float(pos_m[1]), 2)
+            elif isinstance(marker, dict):
+                raw_x = marker.get("x_m")
+                raw_y = marker.get("y_m")
+                if isinstance(raw_x, (int, float)) and isinstance(raw_y, (int, float)):
+                    x_m, y_m = round(float(raw_x), 2), round(float(raw_y), 2)
+            if x_m is not None and y_m is not None:
+                x_pct = round((x_m / width_m) * 100.0, 1)
+                y_pct = round((y_m / height_m) * 100.0, 1)
+                ap_positions_pct[ap.mac.lower()] = (x_pct, y_pct)
+
+            area_name = (
+                get_area_name_from_id(self.hass, ap.area_id) if ap.area_id else None
+            )
+            aps.append(
+                {
+                    "mac": ap.mac,
+                    "name": ap.name or ap.mac,
+                    "area_id": ap.area_id,
+                    "area_name": area_name,
+                    "floor_id": ap.floor_id or target_floor,
+                    "x_m": x_m,
+                    "y_m": y_m,
+                    "x_pct": x_pct,
+                    "y_pct": y_pct,
+                    "channel": ap.channel,
+                    "band": ap.band,
+                    "client_count": ap.client_count,
+                    "avg_rssi": self._compute_ap_avg_rssi(ap.mac),
+                }
+            )
+
+        # Rooms (grid room_labels + vacuum parsed rooms)
+        rooms_by_area: dict[str, dict[str, Any]] = {}
+        for area_id, info in grid.room_labels.items():
+            if not isinstance(info, dict):
+                continue
+            rx = float(info.get("x_m", 0.0))
+            ry = float(info.get("y_m", 0.0))
+            rooms_by_area[area_id] = {
+                "area_id": area_id,
+                "name": str(info.get("name") or get_area_name_from_id(self.hass, area_id)),
+                "x_m": round(rx, 2),
+                "y_m": round(ry, 2),
+                "x_pct": round((rx / width_m) * 100.0, 1),
+                "y_pct": round((ry / height_m) * 100.0, 1),
+                "segment_id": info.get("segment_id"),
+            }
+
+        vac_features = self.localization_engine.get_vacuum_features(target_floor)
+        if vac_features is not None:
+            for room in getattr(vac_features, "rooms", []):
+                r_area_id = getattr(room, "area_id", None) or str(
+                    getattr(room, "segment_id", "")
+                )
+                if not r_area_id or r_area_id in rooms_by_area:
+                    continue
+                rx = float(getattr(room, "centroid_x_m", 0.0))
+                ry = float(getattr(room, "centroid_y_m", 0.0))
+                rooms_by_area[r_area_id] = {
+                    "area_id": r_area_id,
+                    "name": str(getattr(room, "name", r_area_id)),
+                    "x_m": round(rx, 2),
+                    "y_m": round(ry, 2),
+                    "x_pct": round((rx / width_m) * 100.0, 1),
+                    "y_pct": round((ry / height_m) * 100.0, 1),
+                    "segment_id": (
+                        str(room.segment_id)
+                        if getattr(room, "segment_id", None) is not None
+                        else None
+                    ),
+                }
+
+        # Micro-zones
+        micro_zones = [
+            {
+                "name": mz.name,
+                "area_id": mz.area_id,
+                "floor_id": mz.floor_id,
+                "x_m": round(float(mz.x_m), 2),
+                "y_m": round(float(mz.y_m), 2),
+                "x_pct": round((float(mz.x_m) / width_m) * 100.0, 1),
+                "y_pct": round((float(mz.y_m) / height_m) * 100.0, 1),
+                "radius_m": round(float(mz.radius_m), 2),
+            }
+            for mz in self.localization_engine.micro_zones
+            if mz.floor_id == target_floor
+        ]
+
+        # Tracked persons
+        persons = [
+            st.to_dict()
+            for st in self.localization_engine.all_states().values()
+            if st.floor_id == target_floor or target_floor == "default"
+        ]
+
+        # CSI nodes
+        csi_nodes: list[dict[str, Any]] = []
+        for node in self.csi_nodes:
+            node_floor = node.floor_id or "default"
+            if node_floor != target_floor:
+                continue
+            pos = grid.get_csi_position_m(node.device_id)
+            csi_nodes.append(
+                {
+                    "device_id": node.device_id,
+                    "name": node.name,
+                    "area_id": node.area_id,
+                    "floor_id": node_floor,
+                    "x_m": round(float(pos[0]), 2) if pos else None,
+                    "y_m": round(float(pos[1]), 2) if pos else None,
+                    "motion_score": getattr(node, "motion_score_value", None),
+                    "motion_detected": bool(
+                        getattr(node, "motion_detected_value", False)
+                    ),
+                    "is_available": bool(getattr(node, "is_available", False)),
+                }
+            )
+
+        # RF links on this floor
+        rf_links: list[dict[str, Any]] = []
+        for link in self.rf_snapshot.link_states.values():
+            link_floor = link.get("floor_id")
+            if link_floor != target_floor and not (
+                target_floor == "default" and link_floor is None
+            ):
+                continue
+            entry_link = dict(link)
+            ap_mac_val = str(link.get("ap_mac") or "").lower()
+            if ap_mac_val in ap_positions_pct:
+                entry_link["ap_x_pct"], entry_link["ap_y_pct"] = ap_positions_pct[
+                    ap_mac_val
+                ]
+            rf_links.append(entry_link)
+
+        # RF areas summary for this floor
+        rf_status = self.get_rf_sensing_status()
+        floor_area_ids = {
+            a.id
+            for a in get_all_areas(self.hass)
+            if (
+                (fl := get_floor_for_area(self.hass, a.id)) is not None
+                and fl.floor_id == target_floor
+            )
+        }
+        rf_areas = [
+            area_entry
+            for area_entry in rf_status["areas"]
+            if target_floor == "default" or area_entry["area_id"] in floor_area_ids
+        ]
+
+        payload: dict[str, Any] = {
+            "entry_id": self.entry.entry_id,
+            "floor_id": target_floor,
+            "floor_name": floor_name,
+            "available_floors": available_floors,
+            "dimensions": {
+                "width_m": round(float(grid.width_m), 2),
+                "height_m": round(float(grid.height_m), 2),
+                "resolution_m": float(grid.resolution_m),
+                "cols": grid.cols,
+                "rows": grid.rows,
+            },
+            "scanning": self._scanning,
+            "router_available": self.router_available,
+            "aps": aps,
+            "rooms": list(rooms_by_area.values()),
+            "micro_zones": micro_zones,
+            "persons": persons,
+            "csi_nodes": csi_nodes,
+            "rf_links": rf_links,
+            "rf_areas": rf_areas,
+            "heatmap_layers": sorted(self.heatmap_images.get(target_floor, {}).keys()),
+        }
+        if include_grid:
+            payload["grid"] = grid.to_dict()
+        return payload
+
+    def get_person_locations(
+        self,
+        *,
+        person_entity_id: str | None = None,
+        area_id: str | None = None,
+        home_only: bool = False,
+    ) -> dict[str, Any]:
+        """Return JSON-serializable person localization records with optional filters."""
+        target_person = person_entity_id.lower() if person_entity_id else None
+        items: list[dict[str, Any]] = []
+        for st in self.localization_engine.all_states().values():
+            if target_person and (
+                not st.person_entity_id or st.person_entity_id.lower() != target_person
+            ):
+                continue
+            if area_id and st.area_id != area_id:
+                continue
+            if home_only and not st.is_home:
+                continue
+            items.append(st.to_dict())
+
+        return {
+            "entry_id": self.entry.entry_id,
+            "router_available": self.router_available,
+            "count": len(items),
+            "home_count": sum(1 for p in items if p["activity"] != STATE_AWAY),
+            "persons": items,
+        }
+
+    def get_coverage_report(self) -> dict[str, Any]:
+        """Return a JSON-serializable mesh coverage, AP health, and issues report."""
+        summary = self.get_area_coverage_summary()
+        total_areas = int(summary["total_areas"])
+        covered_count = int(summary["covered_count"])
+        coverage_pct = (
+            round((covered_count / total_areas) * 100.0, 1) if total_areas > 0 else 0.0
+        )
+
+        cross_set = set(summary["cross_covered_area_ids"])
+        covered_set = set(summary["covered_area_ids"])
+        area_ap_map: dict[str, list[str]] = summary["area_ap_map"]
+        all_areas: dict[str, str] = summary["all_areas"]
+
+        areas: list[dict[str, Any]] = []
+        for aid, aname in sorted(all_areas.items(), key=lambda kv: kv[1].lower()):
+            if aid in cross_set:
+                status = "cross_covered"
+            elif aid in covered_set:
+                status = "covered"
+            else:
+                status = "uncovered"
+            ap_macs = list(area_ap_map.get(aid, []))
+            ap_mac_set = {m.lower() for m in ap_macs}
+            client_count = sum(
+                1
+                for c in self.router_clients.values()
+                if c.area_id == aid or (c.ap_mac and c.ap_mac.lower() in ap_mac_set)
+            )
+            areas.append(
+                {
+                    "area_id": aid,
+                    "area_name": aname,
+                    "status": status,
+                    "ap_macs": ap_macs,
+                    "client_count": client_count,
+                }
+            )
+
+        aps = [
+            {
+                "mac": ap.mac,
+                "name": ap.name or ap.mac,
+                "area_id": ap.area_id,
+                "floor_id": ap.floor_id,
+                "client_count": ap.client_count,
+                "avg_rssi": self._compute_ap_avg_rssi(ap.mac),
+                "channel": ap.channel,
+                "band": ap.band,
+            }
+            for ap in sorted(
+                self.ap_stats.values(), key=lambda a: (a.name or a.mac).lower()
+            )
+        ]
+
+        unassigned_aps = sorted(
+            ap.name or ap.mac for ap in self.ap_stats.values() if not ap.area_id
+        )
+
+        return {
+            "entry_id": self.entry.entry_id,
+            "router_available": self.router_available,
+            "total_areas": total_areas,
+            "covered_count": covered_count,
+            "cross_covered_count": int(summary["cross_covered_count"]),
+            "uncovered_count": int(summary["uncovered_count"]),
+            "coverage_pct": coverage_pct,
+            "areas": areas,
+            "aps": aps,
+            "unassigned_aps": unassigned_aps,
+            "active_issues": sorted(self.active_issues),
+        }
+
+    def get_rf_sensing_status(
+        self,
+        *,
+        area_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Return JSON-serializable RF disturbance scores, links, and cross-check verdicts."""
+        from .registry_helpers import get_area_name_from_id
+
+        area_ids: set[str] = set()
+        area_ids.update(self.rf_snapshot.area_scores.keys())
+        area_ids.update(self.rf_snapshot.area_motion.keys())
+        area_ids.update(self.rf_crosscheck_results.keys())
+        if area_id is not None:
+            area_ids = {aid for aid in area_ids if aid == area_id}
+
+        areas: list[dict[str, Any]] = []
+        for aid in sorted(area_ids):
+            cc = self.rf_crosscheck_results.get(aid)
+            areas.append(
+                {
+                    "area_id": aid,
+                    "area_name": get_area_name_from_id(self.hass, aid),
+                    "motion_detected": bool(self.rf_snapshot.area_motion.get(aid, False)),
+                    "disturbance_score": float(
+                        self.rf_snapshot.area_scores.get(aid, 0.0)
+                    ),
+                    "active_links_count": int(
+                        self.rf_snapshot.area_active_links.get(aid, 0)
+                    ),
+                    "unidentified_motion": bool(cc.unidentified_motion)
+                    if cc
+                    else False,
+                    "occupant_type": cc.occupant_type if cc else "none",
+                    "verified_occupants": list(cc.verified_occupants) if cc else [],
+                    "unidentified_count": int(cc.unidentified_count) if cc else 0,
+                    "rf_corroborated_occupant": cc.rf_corroborated_occupant
+                    if cc
+                    else None,
+                    "last_unidentified_ts": cc.last_unidentified_ts if cc else None,
+                }
+            )
+
+        links: list[dict[str, Any]] = []
+        for link in self.rf_snapshot.link_states.values():
+            if area_id is not None and link.get("area_id") != area_id:
+                continue
+            links.append(dict(link))
+
+        return {
+            "entry_id": self.entry.entry_id,
+            "rf_sensing_enabled": self.rf_sensing_enabled,
+            "sensitivity": self.rf_sensitivity,
+            "off_delay_sec": self.rf_off_delay,
+            "has_active_perturbation": bool(self.rf_snapshot.has_active_perturbation),
+            "burst_recommended": bool(self.rf_snapshot.burst_recommended),
+            "areas": areas,
+            "links": links,
         }
 
     # ─── Scanning control ─────────────────────────────────────────────────────

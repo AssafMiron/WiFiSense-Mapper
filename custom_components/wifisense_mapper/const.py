@@ -173,6 +173,10 @@ SERVICE_LEARN_BASELINE: Final = "learn_baseline"
 SERVICE_CALIBRATE_VACUUM: Final = "calibrate_vacuum_map"
 SERVICE_EXPORT_MAP: Final = "export_map"
 SERVICE_LINK_NODE_AREA: Final = "link_node_to_area"
+SERVICE_GET_FLOOR_SNAPSHOT: Final = "get_floor_snapshot"
+SERVICE_GET_PERSON_LOCATIONS: Final = "get_person_locations"
+SERVICE_GET_COVERAGE_REPORT: Final = "get_coverage_report"
+SERVICE_GET_RF_SENSING_STATUS: Final = "get_rf_sensing_status"
 
 # ─── Repair issues & documentation ───────────────────────────────────────────
 

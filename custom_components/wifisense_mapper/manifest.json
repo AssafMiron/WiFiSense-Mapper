@@ -11,7 +11,9 @@
     "@AssafMiron"
   ],
   "config_flow": true,
-  "dependencies": [],
+  "dependencies": [
+    "websocket_api"
+  ],
   "documentation": "https://github.com/AssafMiron/WiFiSense-Mapper",
   "integration_type": "hub",
   "iot_class": "local_polling",

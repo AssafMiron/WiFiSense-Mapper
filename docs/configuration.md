@@ -198,16 +198,19 @@ data:
 ---
 
 ### `wifisense_mapper.export_map`
-Exports the current heatmap as a PNG image or raw JSON grid data into `/config/www/` for external dashboards or 3D floorplans.
+Exports the current heatmap as a PNG image or raw JSON grid data into `/config/www/` **and/or** returns the structured payload directly via `SupportsResponse.OPTIONAL`.
 
 ```yaml
-service: wifisense_mapper.export_map
+action: wifisense_mapper.export_map
 data:
   floor_id: ground_floor
   format: png              # png | json
   layer: signal            # signal | variance | motion | anomaly
+  save_to_www: true        # Optional: set false when only consuming response_variable
+  include_base64: false    # Optional: include png_base64 in PNG responses
+response_variable: exported
 ```
-*Files are saved to `/config/www/wifisense_{floor}_{layer}.png` and accessible at `/local/wifisense_{floor}_{layer}.png`.*
+*When `save_to_www: true`, files are saved to `/config/www/wifisense_{floor}_{layer}.png` (or `.json`) and accessible at `/local/wifisense_{floor}_{layer}.png`.*
 
 ---
 
@@ -215,8 +218,52 @@ data:
 Manually override the automatically detected Home Assistant Area for a specific CSI node or Access Point.
 
 ```yaml
-service: wifisense_mapper.link_node_to_area
+action: wifisense_mapper.link_node_to_area
 data:
   node_id: "espectre_living_room"
   area_id: "living_room"
+```
+
+---
+
+### Structured Query Actions (`SupportsResponse.ONLY`)
+
+These read-only actions return JSON payloads directly to automations (`response_variable`), scripts, trigger-based template sensors, Node-RED, other integrations, and HA's REST API (`POST /api/services/wifisense_mapper/<action>?return_response`).
+
+| Action | Optional Parameters | Returned Payload |
+|---|---|---|
+| `wifisense_mapper.get_floor_snapshot` | `floor_id`, `include_grid`, `entry_id` | Floor dimensions, `available_floors`, `aps`, `rooms`, `micro_zones`, `persons`, `csi_nodes`, `rf_links`, `rf_areas`, `heatmap_layers`, optional raw `grid`. |
+| `wifisense_mapper.get_person_locations` | `person_entity_id`, `area_id`, `home_only`, `entry_id` | `count`, `home_count`, and filtered list of person localization dicts. |
+| `wifisense_mapper.get_coverage_report` | `entry_id` | `total_areas`, `covered_count`, `cross_covered_count`, `uncovered_count`, `coverage_pct`, per-area breakdown, AP health, `unassigned_aps`, and `active_issues`. |
+| `wifisense_mapper.get_rf_sensing_status` | `area_id`, `entry_id` | RF sensing settings, `has_active_perturbation`, `burst_recommended`, per-area cross-check verdicts, and `links`. |
+
+Example automation using `response_variable`:
+```yaml
+action: wifisense_mapper.get_person_locations
+data:
+  area_id: living_room
+  home_only: true
+response_variable: living_room_people
+```
+
+---
+
+## 5. WebSocket API (Custom Lovelace Cards & Real-Time Overlays)
+
+WiFiSense Mapper registers native Home Assistant WebSocket commands backed by the same coordinator query builders:
+
+- `wifisense_mapper/get_floor_snapshot` (`floor_id?`, `include_grid?`, `entry_id?`)
+- `wifisense_mapper/subscribe_floor` (`floor_id?`, `include_grid?`, `entry_id?`) — sends an immediate initial snapshot event and pushes live updates on every coordinator update (including fast-path localization updates).
+- `wifisense_mapper/get_person_locations` (`person_entity_id?`, `area_id?`, `home_only?`, `entry_id?`)
+- `wifisense_mapper/get_coverage_report` (`entry_id?`)
+- `wifisense_mapper/get_rf_sensing_status` (`area_id?`, `entry_id?`)
+
+Example custom Lovelace card subscription:
+```js
+const unsub = await hass.connection.subscribeMessage(
+  (snapshot) => {
+    console.log("Floor snapshot:", snapshot.floor_id, snapshot.persons);
+  },
+  { type: "wifisense_mapper/subscribe_floor", floor_id: "ground_floor" }
+);
 ```
