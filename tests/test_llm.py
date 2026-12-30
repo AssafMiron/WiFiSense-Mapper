@@ -47,6 +47,11 @@ from custom_components.wifisense_mapper.llm import (
 )
 
 
+def _unwrap_tool_result(result: Any) -> dict[str, Any]:
+    """Extract dict payload from HA 2026.10+ ToolResult or older dict returns."""
+    return result.data if hasattr(result, "data") else result
+
+
 def _make_llm_context() -> llm.LLMContext:
     """Build an LLMContext compatible with both HA 2024.x and HA 2026+."""
     field_names = {f.name for f in dataclasses.fields(llm.LLMContext)}
@@ -239,17 +244,21 @@ async def test_llm_api_registration_and_tool_calls(hass: HomeAssistant) -> None:
 
     with patch.dict(sys.modules, {"homeassistant.components.conversation": fake_conv}):
         # get_floor_snapshot: default, explicit + include_grid, invalid floor_id
-        snap_default = await api_instance.async_call_tool(
-            llm.ToolInput(tool_name=SERVICE_GET_FLOOR_SNAPSHOT, tool_args={})
+        snap_default = _unwrap_tool_result(
+            await api_instance.async_call_tool(
+                llm.ToolInput(tool_name=SERVICE_GET_FLOOR_SNAPSHOT, tool_args={})
+            )
         )
         assert json.dumps(snap_default)
         assert snap_default["floor_id"] == floor_id
         assert "grid" not in snap_default
 
-        snap_full = await api_instance.async_call_tool(
-            llm.ToolInput(
-                tool_name=SERVICE_GET_FLOOR_SNAPSHOT,
-                tool_args={"floor_id": floor_id, "include_grid": True},
+        snap_full = _unwrap_tool_result(
+            await api_instance.async_call_tool(
+                llm.ToolInput(
+                    tool_name=SERVICE_GET_FLOOR_SNAPSHOT,
+                    tool_args={"floor_id": floor_id, "include_grid": True},
+                )
             )
         )
         assert json.dumps(snap_full)
@@ -257,10 +266,12 @@ async def test_llm_api_registration_and_tool_calls(hass: HomeAssistant) -> None:
         assert len(snap_full["aps"]) == 2
         assert len(snap_full["persons"]) == 2
 
-        snap_missing = await api_instance.async_call_tool(
-            llm.ToolInput(
-                tool_name=SERVICE_GET_FLOOR_SNAPSHOT,
-                tool_args={"floor_id": "nonexistent_floor"},
+        snap_missing = _unwrap_tool_result(
+            await api_instance.async_call_tool(
+                llm.ToolInput(
+                    tool_name=SERVICE_GET_FLOOR_SNAPSHOT,
+                    tool_args={"floor_id": "nonexistent_floor"},
+                )
             )
         )
         assert json.dumps(snap_missing)
@@ -268,21 +279,25 @@ async def test_llm_api_registration_and_tool_calls(hass: HomeAssistant) -> None:
         assert snap_missing["available_floors"] == [floor_id]
 
         # get_person_locations: unfiltered and filtered
-        people_all = await api_instance.async_call_tool(
-            llm.ToolInput(tool_name=SERVICE_GET_PERSON_LOCATIONS, tool_args={})
+        people_all = _unwrap_tool_result(
+            await api_instance.async_call_tool(
+                llm.ToolInput(tool_name=SERVICE_GET_PERSON_LOCATIONS, tool_args={})
+            )
         )
         assert json.dumps(people_all)
         assert people_all["count"] == 2
         assert people_all["home_count"] == 1
 
-        people_filtered = await api_instance.async_call_tool(
-            llm.ToolInput(
-                tool_name=SERVICE_GET_PERSON_LOCATIONS,
-                tool_args={
-                    "person_entity_id": "person.alice",
-                    "area_id": living.id,
-                    "home_only": True,
-                },
+        people_filtered = _unwrap_tool_result(
+            await api_instance.async_call_tool(
+                llm.ToolInput(
+                    tool_name=SERVICE_GET_PERSON_LOCATIONS,
+                    tool_args={
+                        "person_entity_id": "person.alice",
+                        "area_id": living.id,
+                        "home_only": True,
+                    },
+                )
             )
         )
         assert json.dumps(people_filtered)
@@ -290,10 +305,12 @@ async def test_llm_api_registration_and_tool_calls(hass: HomeAssistant) -> None:
         assert people_filtered["persons"][0]["person_name"] == "Alice"
 
         # get_coverage_report (default + explicit valid entry_id)
-        cov = await api_instance.async_call_tool(
-            llm.ToolInput(
-                tool_name=SERVICE_GET_COVERAGE_REPORT,
-                tool_args={"entry_id": entry.entry_id},
+        cov = _unwrap_tool_result(
+            await api_instance.async_call_tool(
+                llm.ToolInput(
+                    tool_name=SERVICE_GET_COVERAGE_REPORT,
+                    tool_args={"entry_id": entry.entry_id},
+                )
             )
         )
         assert json.dumps(cov)
@@ -301,17 +318,21 @@ async def test_llm_api_registration_and_tool_calls(hass: HomeAssistant) -> None:
         assert cov["unassigned_aps"] == ["Unassigned Deco"]
 
         # get_rf_sensing_status: unfiltered and filtered
-        rf_all = await api_instance.async_call_tool(
-            llm.ToolInput(tool_name=SERVICE_GET_RF_SENSING_STATUS, tool_args={})
+        rf_all = _unwrap_tool_result(
+            await api_instance.async_call_tool(
+                llm.ToolInput(tool_name=SERVICE_GET_RF_SENSING_STATUS, tool_args={})
+            )
         )
         assert json.dumps(rf_all)
         assert rf_all["has_active_perturbation"] is True
         assert len(rf_all["links"]) == 1
 
-        rf_filtered = await api_instance.async_call_tool(
-            llm.ToolInput(
-                tool_name=SERVICE_GET_RF_SENSING_STATUS,
-                tool_args={"area_id": living.id},
+        rf_filtered = _unwrap_tool_result(
+            await api_instance.async_call_tool(
+                llm.ToolInput(
+                    tool_name=SERVICE_GET_RF_SENSING_STATUS,
+                    tool_args={"area_id": living.id},
+                )
             )
         )
         assert json.dumps(rf_filtered)
@@ -320,8 +341,12 @@ async def test_llm_api_registration_and_tool_calls(hass: HomeAssistant) -> None:
 
         # Invalid entry_id returns structured error (does not raise)
         for tool_name in tool_names:
-            err_resp = await api_instance.async_call_tool(
-                llm.ToolInput(tool_name=tool_name, tool_args={"entry_id": "bad_entry"})
+            err_resp = _unwrap_tool_result(
+                await api_instance.async_call_tool(
+                    llm.ToolInput(
+                        tool_name=tool_name, tool_args={"entry_id": "bad_entry"}
+                    )
+                )
             )
             assert json.dumps(err_resp)
             assert "error" in err_resp

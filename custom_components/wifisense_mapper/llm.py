@@ -96,6 +96,7 @@ def _build_api_prompt(hass: HomeAssistant, prefix: str = "") -> str:
 class GetFloorSnapshotTool(llm.Tool):
     """LLM tool wrapping WiFiSenseCoordinator.get_floor_snapshot."""
 
+    integration = DOMAIN
     description = (
         "Return a structured 2D snapshot of a WiFiSense floor including dimensions, "
         "access points, rooms, micro-zones, tracked persons, CSI nodes, RF links, "
@@ -161,6 +162,7 @@ class GetFloorSnapshotTool(llm.Tool):
 class GetPersonLocationsTool(llm.Tool):
     """LLM tool wrapping WiFiSenseCoordinator.get_person_locations."""
 
+    integration = DOMAIN
     description = (
         "Return indoor room locations, activity states, coordinates, and tracking "
         "metadata for WiFiSense tracked persons, optionally filtered by person, area, "
@@ -222,6 +224,7 @@ class GetPersonLocationsTool(llm.Tool):
 class GetCoverageReportTool(llm.Tool):
     """LLM tool wrapping WiFiSenseCoordinator.get_coverage_report."""
 
+    integration = DOMAIN
     description = (
         "Return mesh Wi-Fi coverage statistics across Home Assistant areas, access "
         "point health metrics, unassigned APs, and active repair issues."
@@ -259,6 +262,7 @@ class GetCoverageReportTool(llm.Tool):
 class GetRFSensingStatusTool(llm.Tool):
     """LLM tool wrapping WiFiSenseCoordinator.get_rf_sensing_status."""
 
+    integration = DOMAIN
     description = (
         "Return per-area device-free RF motion status, disturbance scores, active RF "
         "link metrics, and cross-check verdicts (verified occupants vs. unidentified "
